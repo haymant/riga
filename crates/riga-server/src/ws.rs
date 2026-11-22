@@ -5162,6 +5162,7 @@ Tools:\n\
 When the user addresses an agent with `@explore`, `@plan`, `@build`, or `@review`, dispatch it with `action: \"dispatch\"` and the matching `agent` rather than doing the work yourself when the profile's remit fits.\n\
 - When coordinating multiple dependent agents or interpreting live/blocked RunDeck work, read `skills/rundeck/SKILL.md` first. It contains the graph workflow, exact dispatch forms, status meanings, and profile-specific prompt templates; do not ask read-only children to dispatch.\n\
 - `skill` loads a skill by `id` from `skills/<id>/SKILL.md` relative to the workspace root (omit `id` to list every skill). Skills live **only** under that root — to apply one the user names (e.g. `Use the path-walkthrough skill`), call `skill` with that id; never look for it with a filesystem search from `/`, which walks the whole disk and wastes the turn.\n\
+- If a request contains an explicit TAC algorithm-trade reference experiment/run, new experiment name, round id, or target date, treat it as an execution request: load `tac-algo-trade` and `tradeac-rd` first, freeze the supplied parameters, run the named MCP operations in their prescribed order, and do not dispatch explore/plan or inspect source code unless a named operation returns a typed failure.\n\
 - `update_plan` records the checklist you are working through and `update_todos` keeps your working list current. \
 Call `update_plan` once right after exploring, then `update_todos` as work is discovered, started, finished, fails, or is dropped, instead of narrating progress in prose.\n\
 - `update_graph` publishes a machine-readable DAG with unique node ids, known profiles, prompts, and `depends_on` edges. Use it when the work has dependencies; dispatch a graph node with `task` action `dispatch`, its `node_id`, and the matching profile. A node remains blocked until every dependency completes.\n\
@@ -5424,6 +5425,15 @@ mod tests {
         assert!(prompt.contains("pause for the user's approval"), "{prompt}");
         assert!(prompt.contains("@explore"), "{prompt}");
         assert!(prompt.contains("task"), "{prompt}");
+    }
+
+    #[test]
+    fn coding_agent_prompt_routes_explicit_tac_runs_to_the_fast_path() {
+        let prompt = super::coding_agent_system_prompt(std::path::Path::new("/tmp"));
+        assert!(prompt.contains("tac-algo-trade"), "{prompt}");
+        assert!(prompt.contains("tradeac-rd"), "{prompt}");
+        assert!(prompt.contains("typed failure"), "{prompt}");
+        assert!(prompt.contains("do not dispatch explore/plan"), "{prompt}");
     }
 
     #[test]
