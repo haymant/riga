@@ -1,8 +1,9 @@
-import { Component, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { createHttpTransport, formatBytes, reduceDownloadState } from "./http";
 import type { ActiveRun, ConversationTurn, DownloadState, LocalModelOverview, ProviderProfile, ProviderProfileInput, ProviderType, RigaEventEnvelope, RigaTransport, RigaTransportListeners, Session as ProtocolSession } from "./protocol";
 import {
   Bot,
+  CircleAlert,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -38,6 +39,9 @@ import { conversationExportFilename, conversationJsonl, matchingNativeSlashComma
 // Sentinel for the composer's local-model entry. Distinct from any remote model
 // id so selecting it is unambiguous.
 const LOCAL_MODEL_VALUE = "__local_model__";
+
+type ToastSeverity = "success" | "error";
+type ToastNotification = { message: string; severity: ToastSeverity };
 
 let idCounter = 0;
 const TRANSCRIPT_BOTTOM_THRESHOLD = 32;
@@ -171,7 +175,10 @@ function AssistantUIInner({
   const [isRunning, setIsRunning] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToastState] = useState<ToastNotification | null>(null);
+  const setToast = useCallback((message: string | null, severity: ToastSeverity = "success") => {
+    setToastState(message === null ? null : { message, severity });
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // The workspace popover: null when closed, otherwise which pane it shows.
   const [workspaceView, setWorkspaceView] = useState<null | "files" | "git">(null);
@@ -1190,7 +1197,7 @@ function AssistantUIInner({
             </div>}<div className="composer-footer"><span><kbd>Enter</kbd> send · <kbd>Shift Enter</kbd> newline · <kbd>↑↓</kbd> history</span>{runDeckCollapsed && <RunDeck collapsed={runDeckCollapsed} onToggle={() => setRunDeckCollapsed((value) => !value)} isRunning={isRunning} onStopRun={stopRun} activeRuns={activeRuns} lens={graphLens} onLensChange={setGraphLens} runIds={runIds} selectedRunId={selectedRunId} onRunChange={setSelectedRunId} focusNode={focusNode} onFocusNode={setFocusNode} graphNodes={graphNodes} plan={agentPlan} todos={agentTodos} tasks={agentTasks} toolRuns={taskTools} evidence={evidence} knowledge={knowledge} />}<span>RIGA Kernel · local</span></div></div>
         </section>
       </main>
-      {toast && <button className="toast" onClick={() => setToast(null)}><Check size={15} /> {toast}</button>}
+              {toast && <div className={`toast ${toast.severity}`} role={toast.severity === "error" ? "alert" : "status"} aria-live={toast.severity === "error" ? "assertive" : "polite"}><span className="toast-icon" aria-hidden="true">{toast.severity === "error" ? <CircleAlert size={15} /> : <Check size={15} />}</span><span>{toast.message}</span><button type="button" className="toast-dismiss" aria-label="Dismiss notification" onClick={() => setToast(null)}><X size={13} /></button></div>}
     </div>
   );
 }
@@ -1558,7 +1565,7 @@ function ProviderProfilesManager({
   activeProviderId?: string;
   onActivated: (profile: ProviderProfile, model: string) => void;
   onRegistryChanged: () => void;
-  onToast: (message: string) => void;
+  onToast: (message: string, severity?: ToastSeverity) => void;
 }) {
   const [profiles, setProfiles] = useState<ProviderProfile[]>([]);
   const [drafts, setDrafts] = useState<Record<string, ProviderProfileDraft>>({});
@@ -1576,7 +1583,7 @@ function ProviderProfilesManager({
       setDrafts(Object.fromEntries(loaded.map((profile) => [profile.id, providerDraftFromProfile(profile)])));
       if (loaded.length) setExpandedId((current) => current ?? loaded[0]?.id ?? null);
     }).catch((error: unknown) => {
-      if (!cancelled) onToast(error instanceof Error ? error.message : "Could not load provider profiles");
+      if (!cancelled) onToast(error instanceof Error ? error.message : "Could not load provider profiles", "error");
     });
     return () => { cancelled = true; };
   }, [connected, transport]);
@@ -1593,7 +1600,7 @@ function ProviderProfilesManager({
       setModelOptions((current) => ({ ...current, [profileId]: models }));
       onToast(`Loaded ${models.length} models`);
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "Model discovery failed");
+      onToast(error instanceof Error ? error.message : "Model discovery failed", "error");
     } finally {
       setBusyId(null);
     }
@@ -1603,7 +1610,7 @@ function ProviderProfilesManager({
     const draft = drafts[key];
     if (!transport || !draft) return;
     if (!draft.name.trim() || !draft.endpoint.trim() || !draft.model.trim()) {
-      onToast("Provider name, endpoint, and model are required");
+      onToast("Provider name, endpoint, and model are required", "error");
       return;
     }
     setBusyId(key);
@@ -1615,7 +1622,7 @@ function ProviderProfilesManager({
       onRegistryChanged();
       onToast(`Saved provider profile: ${saved.name}`);
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "Provider profile could not be saved");
+      onToast(error instanceof Error ? error.message : "Provider profile could not be saved", "error");
     } finally {
       setBusyId(null);
     }
@@ -1630,7 +1637,7 @@ function ProviderProfilesManager({
       onActivated(profile, draft.model);
       onToast(`Active provider: ${profile.name} · ${draft.model}`);
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "Could not activate provider");
+      onToast(error instanceof Error ? error.message : "Could not activate provider", "error");
     } finally {
       setBusyId(null);
     }
@@ -1648,7 +1655,7 @@ function ProviderProfilesManager({
       if (expandedId === profile.id) setExpandedId(null);
       onRegistryChanged();
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "Provider profile could not be deleted");
+      onToast(error instanceof Error ? error.message : "Provider profile could not be deleted", "error");
     } finally {
       setBusyId(null);
     }

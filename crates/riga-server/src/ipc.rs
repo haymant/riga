@@ -228,9 +228,7 @@ impl IpcService {
     }
 
     async fn ensure_sessions_loaded(&self) -> Result<(), String> {
-        let database_configured = std::env::var("DATABASE_URL")
-            .ok()
-            .is_some_and(|url| !url.trim().is_empty());
+        let database_configured = secure_store::configured_database_url().is_some();
         if let Some(sessions) = secure_store::load_json::<Vec<Session>>("sessions").await? {
             self.state
                 .next_id
@@ -243,9 +241,7 @@ impl IpcService {
     }
 
     async fn ensure_transcripts_loaded(&self) -> Result<(), String> {
-        let database_configured = std::env::var("DATABASE_URL")
-            .ok()
-            .is_some_and(|url| !url.trim().is_empty());
+        let database_configured = secure_store::configured_database_url().is_some();
         if let Some(transcripts) = secure_store::load_json::<
             std::collections::HashMap<String, Vec<ws::ConversationTurn>>,
         >("transcripts")
@@ -683,6 +679,7 @@ impl IpcService {
         let record = catalog::McpServerRecord {
             summary,
             api_key: request.api_key.filter(|key| !key.is_empty()),
+            env: Default::default(),
         };
         let mut registry = self.state.mcp_registry.write().await;
         registry.retain(|existing| existing.summary.name != record.summary.name);

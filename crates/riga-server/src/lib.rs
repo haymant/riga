@@ -137,17 +137,10 @@ impl Default for ServerState {
             .filter(|records: &Vec<catalog::McpServerRecord>| !records.is_empty())
             // Fall back to the workspace `.mcp.json` (`mcpServers`) so a host can
             // register MCP servers declaratively — the format `.mcp.json.example`
-            // documents — instead of relying on the Connectors UI. A `command`
-            // resolves from the process working directory, or may be on `PATH`.
-            .unwrap_or_else(|| {
-                catalog::load_mcp_servers(&workspace_root)
-                    .into_iter()
-                    .map(|summary| catalog::McpServerRecord {
-                        summary,
-                        api_key: None,
-                    })
-                    .collect()
-            });
+            // documents — instead of relying on the Connectors UI. Relative
+            // commands and arguments resolve from the workspace root; bare
+            // executable names are still looked up on `PATH`.
+            .unwrap_or_else(|| catalog::load_mcp_servers(&workspace_root));
         let next_id = next_session_number(&sessions);
         Self {
             sessions: Arc::new(RwLock::new(sessions)),
@@ -167,12 +160,10 @@ impl Default for ServerState {
 
 impl ServerState {
     /// Load configured sessions and transcript history before serving requests.
-    /// Supports encrypted files, plain per-user JSON files, and DATABASE_URL.
+    /// Supports encrypted files, plain per-user JSON files, and RIGA_DATABASE_URL.
     pub async fn load() -> Result<Self, String> {
         let state = Self::default();
-        let database_configured = std::env::var("DATABASE_URL")
-            .ok()
-            .is_some_and(|url| !url.trim().is_empty());
+        let database_configured = secure_store::configured_database_url().is_some();
 
         if let Some(sessions) = secure_store::load_json::<Vec<Session>>("sessions").await? {
             *state.sessions.write().await = sessions;
@@ -304,10 +295,12 @@ async fn ws_upgrade(
             records.push(catalog::McpServerRecord {
                 summary: catalog::builtin_health_stdio(),
                 api_key: None,
+                env: Default::default(),
             });
             records.push(catalog::McpServerRecord {
                 summary: catalog::builtin_health_http(),
                 api_key: None,
+                env: Default::default(),
             });
             runtime.connect_records(&records).await;
             ws::upgrade(
@@ -646,6 +639,7 @@ async fn save_mcp_registry(
     let record = catalog::McpServerRecord {
         summary: summary.clone(),
         api_key: request.api_key.filter(|key| !key.is_empty()),
+        env: Default::default(),
     };
     let mut registry = state.mcp_registry.write().await;
     registry.retain(|existing| existing.summary.name != summary.name);

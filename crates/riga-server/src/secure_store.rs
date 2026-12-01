@@ -75,13 +75,29 @@ impl SecureStore {
     }
 }
 
-pub fn database_backend() -> &'static str {
-    match std::env::var("DATABASE_URL").as_deref() {
-        Ok(url) if url.starts_with("sqlite:") => "sqlite",
-        Ok(url) if url.starts_with("postgres:") || url.starts_with("postgresql:") => "postgres",
-        Ok(_) => "unsupported",
-        Err(_) => "encrypted-file",
+/// RIGA uses its own database URL so workspace-wide `DATABASE_URL` values for
+/// other services (for example the trade repository) cannot redirect its store.
+pub fn configured_database_url() -> Option<String> {
+    std::env::var("RIGA_DATABASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn persistence_backend_for(url: Option<&str>, token_configured: bool) -> &'static str {
+    match url {
+        Some(url) if url.starts_with("sqlite:") => "sqlite",
+        Some(url) if url.starts_with("postgres:") || url.starts_with("postgresql:") => "postgres",
+        Some(_) => "unsupported",
+        None if token_configured => "encrypted-file",
+        None => "json-file",
     }
+}
+
+pub fn database_backend() -> &'static str {
+    let token_configured = std::env::var("RIGA_TOKEN")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    persistence_backend_for(configured_database_url().as_deref(), token_configured)
 }
 
 pub(crate) fn data_root() -> PathBuf {
@@ -93,13 +109,29 @@ pub(crate) fn data_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".riga-data"))
 }
 
-/// Loads application state from the configured database, encrypted file store, or a local
+fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        std::io::Write::write_all(&mut file, contents)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)
+    }
+}
+
+/// Loads application state from the configured RIGA database, encrypted file store, or a local
 /// JSON file when no encryption token has been configured yet.
 pub async fn load_json<T: serde::de::DeserializeOwned>(name: &str) -> Result<Option<T>, String> {
-    if let Some(url) = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
+    if let Some(url) = configured_database_url() {
         return load_database(&url, name).await;
     }
     if let Some(store) = SecureStore::from_env() {
@@ -115,13 +147,10 @@ pub async fn load_json<T: serde::de::DeserializeOwned>(name: &str) -> Result<Opt
     }
 }
 
-/// Saves application state to the configured database, encrypted file store, or a local
+/// Saves application state to the configured RIGA database, encrypted file store, or a local
 /// JSON file when no encryption token has been configured yet.
 pub async fn save_json<T: serde::Serialize>(name: &str, value: &T) -> Result<(), String> {
-    if let Some(url) = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
+    if let Some(url) = configured_database_url() {
         return save_database(&url, name, value).await;
     }
     if let Some(store) = SecureStore::from_env() {
@@ -131,11 +160,8 @@ pub async fn save_json<T: serde::Serialize>(name: &str, value: &T) -> Result<(),
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let temp = root.join(format!(".{name}.tmp"));
     let path = root.join(format!("{name}.json"));
-    fs::write(
-        &temp,
-        serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    write_private_file(&temp, &bytes).map_err(|error| error.to_string())?;
     fs::rename(temp, path).map_err(|error| error.to_string())
 }
 
@@ -298,8 +324,40 @@ async fn save_database<T: serde::Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use super::SecureStore;
+    use super::{SecureStore, persistence_backend_for, write_private_file};
     use tempfile::tempdir;
+
+    #[test]
+    fn backend_selection_uses_the_riga_database_url_shape() {
+        assert_eq!(
+            persistence_backend_for(Some("sqlite:///tmp/riga.sqlite?mode=rwc"), false),
+            "sqlite"
+        );
+        assert_eq!(
+            persistence_backend_for(Some("postgresql://localhost/riga"), false),
+            "postgres"
+        );
+        assert_eq!(persistence_backend_for(None, true), "encrypted-file");
+        assert_eq!(persistence_backend_for(None, false), "json-file");
+        assert_eq!(
+            persistence_backend_for(Some("mysql://localhost/riga"), false),
+            "unsupported"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plaintext_state_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        write_private_file(&path, b"{}").unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn encrypted_round_trip_does_not_store_plaintext() {

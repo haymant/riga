@@ -109,6 +109,8 @@ pub struct McpServerRecord {
     pub summary: McpServerSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
 }
 
 pub fn builtin_health_stdio() -> McpServerSummary {
@@ -262,7 +264,7 @@ pub fn load_workspace_files(root: &Path) -> Vec<FileCandidate> {
         .collect()
 }
 
-pub fn load_mcp_servers(root: &Path) -> Vec<McpServerSummary> {
+pub fn load_mcp_servers(root: &Path) -> Vec<McpServerRecord> {
     let path = root.join(".mcp.json");
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
@@ -276,55 +278,91 @@ pub fn load_mcp_servers(root: &Path) -> Vec<McpServerSummary> {
         .map(|servers| {
             servers
                 .iter()
-                .map(|(name, value)| McpServerSummary {
-                    name: name.clone(),
-                    command: value
-                        .get("command")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_else(|| {
-                            if value.get("url").is_some() {
-                                "http-stream"
-                            } else {
-                                "unknown"
-                            }
-                        })
-                        .into(),
-                    args: value
-                        .get("args")
-                        .and_then(serde_json::Value::as_array)
-                        .map(|args| {
-                            args.iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    tools: Vec::new(),
-                    transport: Some(
-                        value
-                            .get("type")
+                .map(|(name, value)| McpServerRecord {
+                    summary: McpServerSummary {
+                        name: name.clone(),
+                        command: value
+                            .get("command")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_else(|| {
                                 if value.get("url").is_some() {
-                                    "http"
+                                    "http-stream"
                                 } else {
-                                    "stdio"
+                                    "unknown"
                                 }
                             })
                             .into(),
-                    ),
-                    url: value
-                        .get("url")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                    api_key_configured: value
-                        .get("apiKey")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some(),
+                        args: value
+                            .get("args")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|args| {
+                                args.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        tools: Vec::new(),
+                        transport: Some(
+                            value
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_else(|| {
+                                    if value.get("url").is_some() {
+                                        "http"
+                                    } else {
+                                        "stdio"
+                                    }
+                                })
+                                .into(),
+                        ),
+                        url: value
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        api_key_configured: value
+                            .get("apiKey")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some(),
+                    },
+                    api_key: None,
+                    env: value
+                        .get("env")
+                        .and_then(serde_json::Value::as_object)
+                        .map(|env| {
+                            env.iter()
+                                .filter_map(|(key, value)| {
+                                    value
+                                        .as_str()
+                                        .map(|value| (key.clone(), expand_mcp_env(value)))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn expand_mcp_env(value: &str) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut cursor = 0;
+    while let Some(relative_start) = value[cursor..].find("${") {
+        let start = cursor + relative_start;
+        expanded.push_str(&value[cursor..start]);
+        let variable_start = start + 2;
+        let Some(relative_end) = value[variable_start..].find('}') else {
+            expanded.push_str(&value[start..]);
+            return expanded;
+        };
+        let end = variable_start + relative_end;
+        let variable = &value[variable_start..end];
+        expanded.push_str(&std::env::var(variable).unwrap_or_else(|_| format!("${{{variable}}}")));
+        cursor = end + 1;
+    }
+    expanded.push_str(&value[cursor..]);
+    expanded
 }
 
 /// The base repository the server operates on.
@@ -1073,7 +1111,13 @@ pub fn catalog(root: &Path) -> BTreeMap<String, serde_json::Value> {
     );
     result.insert(
         "mcp_servers".into(),
-        serde_json::to_value(load_mcp_servers(root)).unwrap(),
+        serde_json::to_value(
+            load_mcp_servers(root)
+                .into_iter()
+                .map(|record| record.summary)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
     );
     result
 }
@@ -1083,6 +1127,38 @@ mod tests {
     use std::path::Path;
 
     use tokio::sync::mpsc;
+
+    #[test]
+    fn manifest_environment_expands_privately_and_is_not_exposed_in_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = r#"{
+            "mcpServers": {
+                "fixture": {
+                    "type": "stdio",
+                    "command": "node",
+                    "args": ["scripts/fixture.mjs"],
+                    "env": {
+                        "NIP_LAKE_DIR": "${HOME}/fina-lake",
+                        "TAC_LAKE_DIR": "./lake"
+                    }
+                }
+            }
+        }"#;
+        std::fs::write(root.path().join(".mcp.json"), manifest).unwrap();
+
+        let records = super::load_mcp_servers(root.path());
+        let record = records.first().unwrap();
+        assert_eq!(
+            record.env.get("NIP_LAKE_DIR").unwrap(),
+            &format!("{}/fina-lake", std::env::var("HOME").unwrap())
+        );
+        assert_eq!(record.env.get("TAC_LAKE_DIR").unwrap(), "./lake");
+
+        let public = super::catalog(root.path());
+        let server = &public["mcp_servers"].as_array().unwrap()[0];
+        assert!(server.get("env").is_none());
+        assert!(server.get("summary").is_none());
+    }
 
     #[tokio::test]
     async fn shell_output_is_emitted_before_the_command_result() {

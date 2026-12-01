@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -29,6 +30,18 @@ pub struct McpRuntime {
 
 /// Minimum delay before a disconnected/failed MCP server is retried.
 const RECONNECT_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn resolve_mcp_command(command: &str, workspace_root: &Path) -> PathBuf {
+    let path = Path::new(command);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if path.components().count() > 1 || workspace_root.join(path).exists() {
+        workspace_root.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
 
 impl McpRuntime {
     pub fn new() -> Self {
@@ -83,12 +96,15 @@ impl McpRuntime {
         let cooldown = self.cooldown.clone();
         let service = match record.summary.transport.as_deref() {
             Some("stdio") | None => {
+                let workspace_root = crate::catalog::workspace_root();
                 let command_name = if record.summary.name == "riga-health-stdio" {
                     std::env::current_exe()
                         .map_err(|error| error.to_string())
-                        .unwrap_or_else(|_| record.summary.command.clone().into())
+                        .unwrap_or_else(|_| {
+                            resolve_mcp_command(&record.summary.command, &workspace_root)
+                        })
                 } else {
-                    record.summary.command.clone().into()
+                    resolve_mcp_command(&record.summary.command, &workspace_root)
                 };
                 let mut command = tokio::process::Command::new(command_name);
                 if record.summary.name == "riga-health-stdio" {
@@ -97,6 +113,10 @@ impl McpRuntime {
                     command.args(&record.summary.args);
                 }
                 let transport = match TokioChildProcess::new(command.configure(|cmd| {
+                    cmd.current_dir(&workspace_root);
+                    for (key, value) in &record.env {
+                        cmd.env(key, value);
+                    }
                     cmd.env("RIGA_MCP_SERVER", &name);
                 })) {
                     Ok(transport) => transport,
@@ -258,6 +278,26 @@ fn sanitize_tool_segment(value: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_mcp_command;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resolves_relative_mcp_commands_against_workspace_root() {
+        let root = Path::new("/workspace/repository");
+        assert_eq!(
+            resolve_mcp_command("modules/target/release/tac-engine", root),
+            root.join("modules/target/release/tac-engine")
+        );
+        assert_eq!(resolve_mcp_command("node", root), PathBuf::from("node"));
+        assert_eq!(
+            resolve_mcp_command("/usr/bin/node", root),
+            PathBuf::from("/usr/bin/node")
+        );
+    }
 }
 
 pub fn definition_to_openai(
