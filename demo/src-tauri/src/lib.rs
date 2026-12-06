@@ -180,6 +180,35 @@ async fn riga_save_mcp_registry(
 }
 
 #[tauri::command]
+async fn riga_delete_mcp_registry(
+    service: State<'_, IpcService>,
+    name: String,
+) -> Result<Vec<riga_server::catalog::McpServerSummary>, String> {
+    service.delete_mcp_registry(&name).await
+}
+
+#[tauri::command]
+fn riga_read_skill(
+    service: State<'_, IpcService>,
+    name: String,
+) -> Result<riga_server::catalog::SkillDocument, String> {
+    service.read_skill(&name)
+}
+
+#[tauri::command]
+fn riga_save_skill(
+    service: State<'_, IpcService>,
+    request: riga_server::catalog::SkillInput,
+) -> Result<riga_server::catalog::SkillDocument, String> {
+    service.save_skill(request)
+}
+
+#[tauri::command]
+fn riga_delete_skill(service: State<'_, IpcService>, name: String) -> Result<(), String> {
+    service.delete_skill(&name)
+}
+
+#[tauri::command]
 async fn riga_configure_provider(
     app: AppHandle,
     service: State<'_, IpcService>,
@@ -396,6 +425,10 @@ pub fn run() {
             riga_list_active_runs,
             riga_list_mcp_registry,
             riga_save_mcp_registry,
+            riga_delete_mcp_registry,
+            riga_read_skill,
+            riga_save_skill,
+            riga_delete_skill,
             riga_configure_provider,
             riga_remote_models,
             riga_provider_profiles,

@@ -37,7 +37,7 @@ export type CatalogItem = {
   insert_text: string;
   requires_approval: boolean;
 };
-export type SkillSummary = { name: string; description: string; path: string };
+export type SkillSummary = { name: string; description: string; path: string; body?: string };
 export type AgentSummary = { name: string; aliases: string[]; purpose: string; read_only: boolean };
 export type FileCandidate = { name: string; path: string };
 export type McpServerSummary = {
@@ -123,6 +123,16 @@ export type McpRegistryRequest = {
   args?: string[];
   url?: string;
   api_key?: string;
+};
+
+export type SkillInput = {
+  name: string;
+  description: string;
+  body: string;
+};
+
+export type SkillDocument = SkillInput & {
+  path: string;
 };
 
 export type CuratedModel = {
@@ -214,6 +224,10 @@ export interface RigaTransport {
   respondToApproval(runId: string, approvalId: string, approved: boolean, option?: "once" | "always"): Promise<void>;
   listMcpRegistry(): Promise<McpServerSummary[]>;
   saveMcpRegistry(request: McpRegistryRequest): Promise<McpServerSummary[]>;
+  deleteMcpRegistry(name: string): Promise<McpServerSummary[]>;
+  readSkill(name: string): Promise<SkillDocument>;
+  saveSkill(input: SkillInput): Promise<SkillDocument>;
+  deleteSkill(name: string): Promise<void>;
   uploadAttachment(file: File, sessionId: string): Promise<Attachment>;
   workspaceEntries(sessionId: string, path: string): Promise<WorkspaceEntry[]>;
   workspaceFile(sessionId: string, path: string): Promise<WorkspaceFile>;
@@ -264,6 +278,10 @@ export const RIGA_TRANSPORT_METHODS = [
   "respondToApproval",
   "listMcpRegistry",
   "saveMcpRegistry",
+  "deleteMcpRegistry",
+  "readSkill",
+  "saveSkill",
+  "deleteSkill",
   "uploadAttachment",
   "workspaceEntries",
   "workspaceFile",

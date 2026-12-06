@@ -144,9 +144,7 @@ fn render_array(items: &[Value]) -> String {
                 headers
                     .iter()
                     .map(|header| match item.get(header) {
-                        Some(value) => {
-                            scalar(value).unwrap_or_else(|| json_to_markdown(value))
-                        }
+                        Some(value) => scalar(value).unwrap_or_else(|| json_to_markdown(value)),
                         None => "—".to_string(),
                     })
                     .collect::<Vec<_>>()
@@ -191,7 +189,10 @@ pub fn tool_output_to_markdown(text: &str) -> String {
             {
                 return json_to_markdown(value);
             }
-            if let Some(text) = items.iter().find_map(|block| block.get("text").and_then(Value::as_str)) {
+            if let Some(text) = items
+                .iter()
+                .find_map(|block| block.get("text").and_then(Value::as_str))
+            {
                 return tool_output_to_markdown(text);
             }
             json_to_markdown(&Value::Array(items))
@@ -222,7 +223,10 @@ mod tests {
         let markdown = json_to_markdown(&json!({"pv": 1.000265, "ki_probability": 0.1127}));
         assert!(markdown.starts_with("| Field | Value |"), "{markdown}");
         assert!(markdown.contains("| pv | 1.000265 |"), "{markdown}");
-        assert!(markdown.contains("| ki_probability | 0.1127 |"), "{markdown}");
+        assert!(
+            markdown.contains("| ki_probability | 0.1127 |"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -232,7 +236,10 @@ mod tests {
             {"id": "final_fixing_eki", "probability": 0.1127},
         ]));
         assert!(markdown.starts_with("| id | probability |"), "{markdown}");
-        assert!(markdown.contains("| final_fixing_eki | 0.1127 |"), "{markdown}");
+        assert!(
+            markdown.contains("| final_fixing_eki | 0.1127 |"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -270,12 +277,22 @@ mod tests {
     fn a_tool_envelope_renders_its_structured_payload() {
         // An object envelope: {"json": …}.
         let envelope = r#"{"json":{"pv":1.5},"text":"{\"pv\":1.5}"}"#;
-        assert_eq!(tool_output_to_markdown(envelope), json_to_markdown(&json!({"pv": 1.5})));
+        assert_eq!(
+            tool_output_to_markdown(envelope),
+            json_to_markdown(&json!({"pv": 1.5}))
+        );
         // A content-block array: [{"type":"json","value":…}, {"type":"text","text":"…"}].
-        let blocks = r#"[{"type":"json","value":{"pv":1.5}},{"type":"text","text":"{\"pv\":1.5}"}]"#;
-        assert_eq!(tool_output_to_markdown(blocks), json_to_markdown(&json!({"pv": 1.5})));
+        let blocks =
+            r#"[{"type":"json","value":{"pv":1.5}},{"type":"text","text":"{\"pv\":1.5}"}]"#;
+        assert_eq!(
+            tool_output_to_markdown(blocks),
+            json_to_markdown(&json!({"pv": 1.5}))
+        );
         // A text-only result whose text is JSON still becomes a table.
         let text_only = r#"[{"type":"text","text":"{\"pv\":2}"}]"#;
-        assert_eq!(tool_output_to_markdown(text_only), json_to_markdown(&json!({"pv": 2})));
+        assert_eq!(
+            tool_output_to_markdown(text_only),
+            json_to_markdown(&json!({"pv": 2}))
+        );
     }
 }

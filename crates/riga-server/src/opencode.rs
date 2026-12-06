@@ -133,7 +133,9 @@ impl OpenCodeService {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("Could not start the RIGA OpenCode adapter ({program}): {error}"))?;
+            .map_err(|error| {
+                format!("Could not start the RIGA OpenCode adapter ({program}): {error}")
+            })?;
 
         // Keep a bounded tail of the adapter's output for the error message.
         let output = Arc::new(Mutex::new(String::new()));
@@ -150,9 +152,7 @@ impl OpenCodeService {
             if let Some(mut previous) = guard.take() {
                 let _ = previous.child.kill().await;
             }
-            *guard = Some(Running {
-                child,
-            });
+            *guard = Some(Running { child });
         }
 
         // Wait for `/health`.

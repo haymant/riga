@@ -90,7 +90,9 @@ fn set_at(node: &mut Value, steps: &[Step], path: &str, value: Value) -> Result<
                 .ok_or_else(|| format!("'{path}': [{index}] is not inside an array"))?;
             let len = items.len();
             if *index >= len {
-                return Err(format!("'{path}': index {index} is out of range (len {len})"));
+                return Err(format!(
+                    "'{path}': index {index} is out of range (len {len})"
+                ));
             }
             if last {
                 items[*index] = value;
@@ -157,8 +159,18 @@ mod tests {
     #[test]
     fn the_embedded_template_is_a_price_request() {
         let template = default_template();
-        assert!(template.get("trade").and_then(|t| t.get("strike")).is_some());
-        assert!(template.get("market").and_then(|m| m.get("correlation")).is_some());
+        assert!(
+            template
+                .get("trade")
+                .and_then(|t| t.get("strike"))
+                .is_some()
+        );
+        assert!(
+            template
+                .get("market")
+                .and_then(|m| m.get("correlation"))
+                .is_some()
+        );
         assert_eq!(template["trade"]["strike"], json!(0.78));
     }
 
@@ -219,12 +231,20 @@ mod tests {
             json!({"request": request})
         );
         assert_eq!(
-            compose_input("query_execution_net", Some(json!({})), Some(request.clone())),
+            compose_input(
+                "query_execution_net",
+                Some(json!({})),
+                Some(request.clone())
+            ),
             json!({"request": request})
         );
         // Other params survive alongside the injected request.
         assert_eq!(
-            compose_input("query_path_cube", Some(json!({"percentile": 0.05})), Some(request.clone())),
+            compose_input(
+                "query_path_cube",
+                Some(json!({"percentile": 0.05})),
+                Some(request.clone())
+            ),
             json!({"percentile": 0.05, "request": request})
         );
         // No request → the base input is untouched (baseline fixture behaviour).

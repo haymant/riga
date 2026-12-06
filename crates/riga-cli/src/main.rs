@@ -10,7 +10,9 @@ mod ui;
 
 use clap::Parser;
 use model::{CatalogEntry, CompletionItem, ConnectionState, ProviderForm};
-use riga_server::{CreateSessionRequest, ServerState, catalog::McpServerSummary, ipc::McpToolStatus};
+use riga_server::{
+    CreateSessionRequest, ServerState, catalog::McpServerSummary, ipc::McpToolStatus,
+};
 use serde_json::json;
 use transport::IpcTransport;
 
@@ -198,8 +200,8 @@ async fn main() -> Result<(), String> {
             None => serde_json::json!({}),
             Some(text) if text.starts_with('@') => {
                 let path = &text[1..];
-                let body = std::fs::read_to_string(path)
-                    .map_err(|error| format!("{path}: {error}"))?;
+                let body =
+                    std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
                 serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?
             }
             Some(text) => {
@@ -210,9 +212,7 @@ async fn main() -> Result<(), String> {
         // there are overrides to apply to the shipped baseline.
         let mut request: Option<serde_json::Value> = if let Some(path) = args.template.as_deref() {
             let body = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-            Some(
-                serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?,
-            )
+            Some(serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?)
         } else if !args.set.is_empty() {
             Some(template::default_template())
         } else if tool == "price_trade" {
@@ -244,7 +244,11 @@ async fn main() -> Result<(), String> {
 fn render_mcp_tools(status: &[McpToolStatus]) -> String {
     let mut out = format!("# MCP servers ({})\n", status.len());
     for server in status {
-        let state = if server.connected { "connected" } else { "unreachable" };
+        let state = if server.connected {
+            "connected"
+        } else {
+            "unreachable"
+        };
         out.push_str(&format!(
             "\n## {} — {} · {} tools\n\n",
             server.name,
@@ -614,10 +618,16 @@ mod tests {
         ];
         let text = render_mcp_tools(&status);
         assert!(text.contains("# MCP servers (2)"), "{text}");
-        assert!(text.contains("## riga-flow — connected · 2 tools"), "{text}");
+        assert!(
+            text.contains("## riga-flow — connected · 2 tools"),
+            "{text}"
+        );
         // Tools are sorted, so the listing is stable.
         assert!(text.contains("`a_tool`, `b_tool`"), "{text}");
-        assert!(text.contains("## tac-engine — unreachable · 0 tools"), "{text}");
+        assert!(
+            text.contains("## tac-engine — unreachable · 0 tools"),
+            "{text}"
+        );
         assert!(text.contains("not connected"), "{text}");
     }
 

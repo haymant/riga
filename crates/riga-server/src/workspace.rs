@@ -298,13 +298,24 @@ mod tests {
         git(&["commit", "-q", "-m", "seed"]);
         // `.mcp.json` is committed; the registry is gitignored (never in git).
         std::fs::write(base.join(".mcp.json"), "{\"mcpServers\":{}}").unwrap();
-        std::fs::write(base.join(".riga-mcp-registry.json"), "[{\"name\":\"riga-flow\"}]").unwrap();
+        std::fs::write(
+            base.join(".riga-mcp-registry.json"),
+            "[{\"name\":\"riga-flow\"}]",
+        )
+        .unwrap();
         // Skills that are uncommitted must still reach the worktree.
         std::fs::create_dir_all(base.join("skills/demo")).unwrap();
-        std::fs::write(base.join("skills/demo/SKILL.md"), "---\nname: demo\n---\nbody").unwrap();
+        std::fs::write(
+            base.join("skills/demo/SKILL.md"),
+            "---\nname: demo\n---\nbody",
+        )
+        .unwrap();
 
         let worktree = ensure_worktree(base, "session-1").await.unwrap();
-        assert!(worktree.join(".mcp.json").is_file(), "committed config not mirrored");
+        assert!(
+            worktree.join(".mcp.json").is_file(),
+            "committed config not mirrored"
+        );
         assert!(
             worktree.join(".riga-mcp-registry.json").is_file(),
             "gitignored registry not mirrored into the worktree"

@@ -676,28 +676,58 @@ impl IpcService {
                 .as_deref()
                 .is_some_and(|key| !key.is_empty()),
         };
-        let record = catalog::McpServerRecord {
+        let mut record = catalog::McpServerRecord {
             summary,
             api_key: request.api_key.filter(|key| !key.is_empty()),
             env: Default::default(),
         };
         let mut registry = self.state.mcp_registry.write().await;
+        if let Some(existing) = registry
+            .iter()
+            .find(|existing| existing.summary.name == record.summary.name)
+        {
+            if record.api_key.is_none() {
+                record.api_key = existing.api_key.clone();
+            }
+            record.summary.api_key_configured =
+                record.summary.api_key_configured || existing.summary.api_key_configured;
+            record.env = existing.env.clone();
+        }
         registry.retain(|existing| existing.summary.name != record.summary.name);
         registry.push(record);
         let snapshot = registry.clone();
         drop(registry);
-        if let Some(store) = &self.state.secure_store {
-            store
-                .save("mcp_registry", &snapshot)
-                .map_err(|error| error.to_string())?;
-        } else {
-            std::fs::write(
-                self.state.workspace_root.join(".riga-mcp-registry.json"),
-                serde_json::to_vec_pretty(&snapshot).unwrap_or_default(),
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        crate::persist_mcp_registry(&self.state, &snapshot)?;
         Ok(snapshot.into_iter().map(|record| record.summary).collect())
+    }
+
+    pub async fn delete_mcp_registry(
+        &self,
+        name: &str,
+    ) -> Result<Vec<catalog::McpServerSummary>, String> {
+        let name = name.trim();
+        let mut registry = self.state.mcp_registry.write().await;
+        let before = registry.len();
+        registry.retain(|existing| existing.summary.name != name);
+        if registry.len() == before {
+            return Err(format!("MCP server '{name}' does not exist"));
+        }
+        let snapshot = registry.clone();
+        drop(registry);
+        crate::persist_mcp_registry(&self.state, &snapshot)?;
+        Ok(snapshot.into_iter().map(|record| record.summary).collect())
+    }
+
+    pub fn read_skill(&self, name: &str) -> Result<catalog::SkillDocument, String> {
+        catalog::read_skill(&self.state.workspace_root, name)
+    }
+
+    pub fn save_skill(&self, input: catalog::SkillInput) -> Result<catalog::SkillDocument, String> {
+        catalog::save_skill(&self.state.workspace_root, input)
+    }
+
+    pub fn delete_skill(&self, name: &str) -> Result<(), String> {
+        catalog::delete_skill(&self.state.workspace_root, name)
     }
 
     pub fn subscribe_local_models(

@@ -51,6 +51,10 @@ const REQUEST_METHODS = [
   "respondToApproval",
   "listMcpRegistry",
   "saveMcpRegistry",
+  "deleteMcpRegistry",
+  "readSkill",
+  "saveSkill",
+  "deleteSkill",
   "uploadAttachment",
   "workspaceEntries",
   "workspaceFile",
@@ -87,6 +91,10 @@ function callRequest(transport: RigaTransport, method: RequestMethod): Promise<u
     case "respondToApproval": return transport.respondToApproval("run", "approval", true);
     case "listMcpRegistry": return transport.listMcpRegistry();
     case "saveMcpRegistry": return transport.saveMcpRegistry({ name: "health", transport: "stdio", command: "health-mcp" });
+    case "deleteMcpRegistry": return transport.deleteMcpRegistry("health");
+    case "readSkill": return transport.readSkill("review");
+    case "saveSkill": return transport.saveSkill({ name: "review", description: "Review", body: "# Review" });
+    case "deleteSkill": return transport.deleteSkill("review");
     case "uploadAttachment": return transport.uploadAttachment(new File(["hello"], "note.txt"), "session");
     case "workspaceEntries": return transport.workspaceEntries("session", "src");
     case "workspaceFile": return transport.workspaceFile("session", "src/app.tsx");

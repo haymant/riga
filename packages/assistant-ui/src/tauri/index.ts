@@ -20,6 +20,8 @@ import type {
   ProviderProfile,
   ProviderProfileInput,
   ProviderType,
+  SkillDocument,
+  SkillInput,
   WorkspaceDiff,
   WorkspaceEntry,
   WorkspaceFile,
@@ -48,6 +50,10 @@ export const RIGA_IPC_COMMANDS = {
   approval: "riga_respond_to_approval",
   listMcpRegistry: "riga_list_mcp_registry",
   saveMcpRegistry: "riga_save_mcp_registry",
+  deleteMcpRegistry: "riga_delete_mcp_registry",
+  readSkill: "riga_read_skill",
+  saveSkill: "riga_save_skill",
+  deleteSkill: "riga_delete_skill",
   uploadAttachment: "riga_upload_attachment",
   workspaceEntries: "riga_workspace_entries",
   workspaceFile: "riga_workspace_file",
@@ -149,6 +155,10 @@ export class RigaTauriTransport implements RigaTransport {
   }
   listMcpRegistry(): Promise<McpServerSummary[]> { return this.call(RIGA_IPC_COMMANDS.listMcpRegistry); }
   saveMcpRegistry(request: McpRegistryRequest): Promise<McpServerSummary[]> { return this.call(RIGA_IPC_COMMANDS.saveMcpRegistry, { request }); }
+  deleteMcpRegistry(name: string): Promise<McpServerSummary[]> { return this.call(RIGA_IPC_COMMANDS.deleteMcpRegistry, { name }); }
+  readSkill(name: string): Promise<SkillDocument> { return this.call(RIGA_IPC_COMMANDS.readSkill, { name }); }
+  saveSkill(input: SkillInput): Promise<SkillDocument> { return this.call(RIGA_IPC_COMMANDS.saveSkill, { request: input }); }
+  deleteSkill(name: string): Promise<void> { return this.call(RIGA_IPC_COMMANDS.deleteSkill, { name }); }
 
   async uploadAttachment(file: File, sessionId: string): Promise<Attachment> {
     const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));

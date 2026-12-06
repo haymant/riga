@@ -83,6 +83,36 @@ pub struct SkillSummary {
     pub path: String,
 }
 
+/// One skill as exposed to the settings UI: the summary plus its Markdown body.
+/// The agent-facing `skill` tool keeps using [`SkillSummary`] so listing skills
+/// does not dump every instruction file into the model context.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub body: String,
+}
+
+/// Editable representation of one skill. `body` is the Markdown after the
+/// front matter so the UI never asks users to hand-write YAML delimiters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDocument {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SkillInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileCandidate {
     pub name: String,
@@ -208,7 +238,26 @@ pub fn builtins() -> Vec<CatalogItem> {
     .collect()
 }
 
-pub fn load_skills(root: &Path) -> Vec<SkillSummary> {
+fn skill_description(text: &str) -> String {
+    text.lines()
+        .find_map(|line| {
+            let raw = line.strip_prefix("description:")?.trim();
+            // Descriptions are written as JSON strings (valid YAML scalars) so
+            // colons, quotes, and backslashes survive a round-trip. Older skills
+            // stored a plain scalar, which falls back to the raw value.
+            Some(serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned()))
+        })
+        .unwrap_or_else(|| {
+            text.lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("Skill")
+                .trim_start_matches('#')
+                .trim()
+                .to_owned()
+        })
+}
+
+fn read_skill_entries(root: &Path) -> Vec<SkillCatalogEntry> {
     let skills_root = root.join("skills");
     let Ok(entries) = fs::read_dir(&skills_root) else {
         return Vec::new();
@@ -218,28 +267,129 @@ pub fn load_skills(root: &Path) -> Vec<SkillSummary> {
         .filter_map(|entry| {
             let path = entry.path().join("SKILL.md");
             let text = fs::read_to_string(&path).ok()?;
-            let description = text
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("description:")
-                        .map(str::trim)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| {
-                    text.lines()
-                        .find(|line| !line.trim().is_empty())
-                        .unwrap_or("Skill")
-                        .trim_start_matches('#')
-                        .trim()
-                        .to_owned()
-                });
-            Some(SkillSummary {
+            Some(SkillCatalogEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
-                description,
+                description: skill_description(&text),
                 path: path.display().to_string(),
+                body: skill_body(&text),
             })
         })
         .collect()
+}
+
+/// Summaries for the agent-facing `skill` tool. Bodies are omitted deliberately:
+/// listing skills should not dump every instruction file into the model context.
+pub fn load_skills(root: &Path) -> Vec<SkillSummary> {
+    read_skill_entries(root)
+        .into_iter()
+        .map(|entry| SkillSummary {
+            name: entry.name,
+            description: entry.description,
+            path: entry.path,
+        })
+        .collect()
+}
+
+/// Entries for the settings UI, which needs the body to open the editor without
+/// a second request.
+pub fn load_skill_catalog(root: &Path) -> Vec<SkillCatalogEntry> {
+    read_skill_entries(root)
+}
+
+/// Markdown after the optional `---` front matter block. Existing skills in the
+/// wild sometimes put `name:`/`description:` directly in the body, so only strip
+/// a block that actually starts with a delimiter.
+fn skill_body(text: &str) -> String {
+    let trimmed = text.trim_start_matches('\u{feff}');
+    let mut lines = trimmed.lines();
+    if !lines.next().is_some_and(|line| line.trim() == "---") {
+        return trimmed.to_owned();
+    }
+    let mut body = String::new();
+    let mut in_front_matter = true;
+    for line in lines {
+        if in_front_matter {
+            if line.trim() == "---" {
+                in_front_matter = false;
+            }
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    body.trim_matches('\n').to_owned()
+}
+
+fn validate_skill_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("skill name is required".into());
+    }
+    if name.len() > 64 {
+        return Err("skill name must be 64 characters or fewer".into());
+    }
+    if name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
+    {
+        return Err("skill name may contain only letters, numbers, '-' and '_'".into());
+    }
+    Ok(name)
+}
+
+fn skill_file(root: &Path, name: &str) -> PathBuf {
+    root.join("skills").join(name).join("SKILL.md")
+}
+
+pub fn read_skill(root: &Path, name: &str) -> Result<SkillDocument, String> {
+    let name = validate_skill_name(name)?;
+    let path = skill_file(root, name);
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("could not read skill '{name}': {error}"))?;
+    Ok(SkillDocument {
+        name: name.to_owned(),
+        description: skill_description(&text),
+        body: skill_body(&text),
+        path: path.display().to_string(),
+    })
+}
+
+pub fn save_skill(root: &Path, input: SkillInput) -> Result<SkillDocument, String> {
+    let name = validate_skill_name(&input.name)?.to_owned();
+    let description = input.description.trim().to_owned();
+    if description.is_empty() {
+        return Err("skill description is required".into());
+    }
+    let body = input.body.trim_end().to_owned();
+    let path = skill_file(root, &name);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create skill directory: {error}"))?;
+    }
+    let serialized_description = serde_json::to_string(&description)
+        .unwrap_or_else(|_| format!("\"{}\"", description.replace('"', "\\\"")));
+    let document = format!("---\nname: {name}\ndescription: {serialized_description}\n---\n\n{body}\n");
+    fs::write(&path, document)
+        .map_err(|error| format!("could not save skill '{name}': {error}"))?;
+    Ok(SkillDocument {
+        name,
+        description,
+        body,
+        path: path.display().to_string(),
+    })
+}
+
+pub fn delete_skill(root: &Path, name: &str) -> Result<(), String> {
+    let name = validate_skill_name(name)?;
+    let dir = root.join("skills").join(name);
+    if !dir.is_dir() {
+        return Err(format!("skill '{name}' does not exist"));
+    }
+    fs::remove_dir_all(&dir).map_err(|error| format!("could not delete skill '{name}': {error}"))
 }
 
 pub fn load_workspace_files(root: &Path) -> Vec<FileCandidate> {
@@ -1103,7 +1253,7 @@ pub fn catalog(root: &Path) -> BTreeMap<String, serde_json::Value> {
     );
     result.insert(
         "skills".into(),
-        serde_json::to_value(load_skills(root)).unwrap(),
+        serde_json::to_value(load_skill_catalog(root)).unwrap(),
     );
     result.insert(
         "files".into(),
@@ -1158,6 +1308,33 @@ mod tests {
         let server = &public["mcp_servers"].as_array().unwrap()[0];
         assert!(server.get("env").is_none());
         assert!(server.get("summary").is_none());
+    }
+
+    #[test]
+    fn skills_round_trip_front_matter_with_special_characters() {
+        let root = tempfile::tempdir().unwrap();
+        let description = "Ship: safely \"every\" time \\o/";
+        let saved = super::save_skill(
+            root.path(),
+            super::SkillInput {
+                name: "deploy".into(),
+                description: description.into(),
+                body: "# Deploy\n\nRun checks.".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.description, description);
+
+        let loaded = super::read_skill(root.path(), "deploy").unwrap();
+        assert_eq!(loaded.description, description);
+        assert_eq!(loaded.body, "# Deploy\n\nRun checks.");
+
+        let summaries = super::load_skills(root.path());
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].description, description);
+
+        super::delete_skill(root.path(), "deploy").unwrap();
+        assert!(super::read_skill(root.path(), "deploy").is_err());
     }
 
     #[tokio::test]

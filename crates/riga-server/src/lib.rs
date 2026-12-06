@@ -233,6 +233,12 @@ pub fn router(state: ServerState) -> Router {
             "/mcp/registry",
             get(list_mcp_registry).post(save_mcp_registry),
         )
+        .route(
+            "/mcp/registry/{name}",
+            delete(delete_mcp_registry),
+        )
+        .route("/skills", post(save_skill))
+        .route("/skills/{name}", get(read_skill).delete(delete_skill))
         .route("/mcp/health", post(mcp_health_http))
         .route("/attachments", post(upload_attachment))
         .route("/sessions", get(list_sessions).post(create_session))
@@ -636,33 +642,129 @@ async fn save_mcp_registry(
             .as_deref()
             .is_some_and(|key| !key.is_empty()),
     };
-    let record = catalog::McpServerRecord {
-        summary: summary.clone(),
+    let mut record = catalog::McpServerRecord {
+        summary,
         api_key: request.api_key.filter(|key| !key.is_empty()),
         env: Default::default(),
     };
     let mut registry = state.mcp_registry.write().await;
-    registry.retain(|existing| existing.summary.name != summary.name);
+    if let Some(existing) = registry
+        .iter()
+        .find(|existing| existing.summary.name == record.summary.name)
+    {
+        // Editing a server without retyping its key must not erase the stored
+        // secret, and declarative env entries survive a UI edit.
+        if record.api_key.is_none() {
+            record.api_key = existing.api_key.clone();
+        }
+        record.summary.api_key_configured =
+            record.summary.api_key_configured || existing.summary.api_key_configured;
+        record.env = existing.env.clone();
+    }
+    registry.retain(|existing| existing.summary.name != record.summary.name);
     registry.push(record);
     let records = registry.clone();
     drop(registry);
-    let persist_result = if let Some(store) = &state.secure_store {
-        store.save("mcp_registry", &records)
-    } else {
-        std::fs::write(
-            state.workspace_root.join(".riga-mcp-registry.json"),
-            serde_json::to_vec_pretty(&records).unwrap_or_default(),
-        )
-        .map_err(|error| error.to_string())
-    };
-    if let Err(error) = persist_result {
+    if let Err(error) = persist_mcp_registry(&state, &records) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": error })),
         )
             .into_response();
     }
-    (StatusCode::CREATED, Json(summary)).into_response()
+    let summaries = records
+        .into_iter()
+        .map(|record| record.summary)
+        .collect::<Vec<_>>();
+    (StatusCode::CREATED, Json(summaries)).into_response()
+}
+
+async fn delete_mcp_registry(
+    State(state): State<ServerState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = name.trim();
+    let mut registry = state.mcp_registry.write().await;
+    let before = registry.len();
+    registry.retain(|existing| existing.summary.name != name);
+    if registry.len() == before {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("MCP server '{name}' does not exist") })),
+        )
+            .into_response();
+    }
+    let records = registry.clone();
+    drop(registry);
+    if let Err(error) = persist_mcp_registry(&state, &records) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response();
+    }
+    let summaries = records
+        .into_iter()
+        .map(|record| record.summary)
+        .collect::<Vec<_>>();
+    Json(summaries).into_response()
+}
+
+pub(crate) fn persist_mcp_registry(
+    state: &ServerState,
+    records: &[catalog::McpServerRecord],
+) -> Result<(), String> {
+    if let Some(store) = &state.secure_store {
+        store.save("mcp_registry", &records)
+    } else {
+        std::fs::write(
+            state.workspace_root.join(".riga-mcp-registry.json"),
+            serde_json::to_vec_pretty(records).unwrap_or_default(),
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+async fn read_skill(
+    State(state): State<ServerState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    match catalog::read_skill(&state.workspace_root, &name) {
+        Ok(document) => Json(document).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_skill(
+    State(state): State<ServerState>,
+    Json(input): Json<catalog::SkillInput>,
+) -> impl IntoResponse {
+    match catalog::save_skill(&state.workspace_root, input) {
+        Ok(document) => (StatusCode::CREATED, Json(document)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_skill(
+    State(state): State<ServerState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    match catalog::delete_skill(&state.workspace_root, &name) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1090,5 +1192,52 @@ mod tests {
         let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(created["id"].as_str().unwrap().starts_with("session-"));
         assert_eq!(created["title"], "Test");
+    }
+
+    #[tokio::test]
+    async fn skill_routes_read_a_saved_skill() {
+        let root = tempfile::tempdir().unwrap();
+        crate::catalog::save_skill(
+            root.path(),
+            crate::catalog::SkillInput {
+                name: "deploy".into(),
+                description: "Ship: fast".into(),
+                body: "# Deploy".into(),
+            },
+        )
+        .unwrap();
+        let mut state = ServerState::default();
+        state.workspace_root = root.path().to_path_buf();
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/skills/deploy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(document["name"], "deploy");
+        assert_eq!(document["description"], "Ship: fast");
+        assert_eq!(document["body"], "# Deploy");
+
+        let catalog = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = catalog.into_body().collect().await.unwrap().to_bytes();
+        let catalog: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(catalog["skills"][0]["name"], "deploy");
     }
 }

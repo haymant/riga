@@ -16,6 +16,8 @@ import type {
   RigaTransport,
   RigaTransportListeners,
   Session,
+  SkillDocument,
+  SkillInput,
   WorkspaceDiff,
   WorkspaceEntry,
   WorkspaceFile,
@@ -38,6 +40,15 @@ export class RigaHttpClient {
   }
   async deleteProviderProfile(providerId: string): Promise<void> {
     return this.request(`/providers/${encodeURIComponent(providerId)}`, { method: "DELETE" });
+  }
+  async readSkill(name: string): Promise<SkillDocument> {
+    return this.request(`/skills/${encodeURIComponent(name)}`);
+  }
+  async saveSkill(input: SkillInput): Promise<SkillDocument> {
+    return this.request("/skills", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
+  }
+  async deleteSkill(name: string): Promise<void> {
+    return this.request(`/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
   }
   async listSessions(): Promise<Session[]> { return this.request("/sessions"); }
   async createSession(request: CreateSessionRequest): Promise<Session> {
@@ -101,9 +112,26 @@ export class RigaHttpClient {
   }
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, init);
-    if (!response.ok) throw new Error(`RIGA request failed with ${response.status}`);
+    if (!response.ok) {
+      // Surface the server's JSON error when there is one; otherwise fall back
+      // to the status so a misrouted request does not look like a parse error.
+      let detail = "";
+      try {
+        const body = (await response.json()) as { error?: unknown };
+        if (typeof body?.error === "string" && body.error.trim()) detail = `: ${body.error}`;
+      } catch {
+        // No JSON body (for example, a dev-server HTML fallback).
+      }
+      throw new Error(`RIGA request failed with ${response.status}${detail}`);
+    }
     if (response.status === 204) return undefined as T;
-    return (await response.json()) as T;
+    const text = await response.text();
+    if (!text) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error(`RIGA returned a non-JSON response for ${path}`);
+    }
   }
 }
 
@@ -152,6 +180,12 @@ export class RigaHttpTransport implements RigaTransport {
   saveMcpRegistry(request: McpRegistryRequest): Promise<McpServerSummary[]> {
     return this.request("/mcp/registry", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request) });
   }
+  deleteMcpRegistry(name: string): Promise<McpServerSummary[]> {
+    return this.request(`/mcp/registry/${encodeURIComponent(name)}`, { method: "DELETE" });
+  }
+  readSkill(name: string): Promise<SkillDocument> { return this.resources.readSkill(name); }
+  saveSkill(input: SkillInput): Promise<SkillDocument> { return this.resources.saveSkill(input); }
+  deleteSkill(name: string): Promise<void> { return this.resources.deleteSkill(name); }
   async uploadAttachment(file: File, sessionId: string): Promise<Attachment> {
     const form = new FormData();
     form.append("file", file, file.name);

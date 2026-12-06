@@ -1,7 +1,8 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { createHttpTransport, formatBytes, reduceDownloadState } from "./http";
-import type { ActiveRun, ConversationTurn, DownloadState, LocalModelOverview, ProviderProfile, ProviderProfileInput, ProviderType, RigaEventEnvelope, RigaTransport, RigaTransportListeners, Session as ProtocolSession } from "./protocol";
+import type { ActiveRun, ConversationTurn, DownloadState, LocalModelOverview, ProviderProfile, ProviderProfileInput, ProviderType, RigaEventEnvelope, RigaTransport, RigaTransportListeners, Session as ProtocolSession, SkillDocument, SkillInput } from "./protocol";
 import {
+  BookOpen,
   Bot,
   CircleAlert,
   Check,
@@ -12,6 +13,10 @@ import {
   Code2,
   FolderOpen,
   FolderTree,
+  Search,
+  Server,
+  Trash2,
+  Wrench,
   GitBranch,
   Maximize2,
   Menu,
@@ -34,7 +39,7 @@ import { WorkspacePanel } from "./WorkspacePanel";
 import { useResizablePopover } from "./useResizablePopover";
 import { DEFAULT_ASSISTANT_UI_OPTIONS, type AssistantUiOptions } from "./options";
 import { RunGraphPanel } from "./RunGraphPanel";
-import { conversationExportFilename, conversationJsonl, matchingNativeSlashCommands, NATIVE_SLASH_COMMANDS, parseNativeSlashCommand } from "./native-commands";
+import { conversationExportFilename, conversationJsonl, NATIVE_SLASH_COMMANDS, parseNativeSlashCommand } from "./native-commands";
 
 // Sentinel for the composer's local-model entry. Distinct from any remote model
 // id so selecting it is unambiguous.
@@ -48,6 +53,42 @@ const TRANSCRIPT_BOTTOM_THRESHOLD = 32;
 
 function isTranscriptAtBottom(element: HTMLElement): boolean {
   return element.scrollHeight - element.scrollTop - element.clientHeight <= TRANSCRIPT_BOTTOM_THRESHOLD;
+}
+
+/**
+ * Match a free-form filter against a catalog entry.
+ *
+ * Every word in the query must appear somewhere in the combined text, rather
+ * than requiring the entry to start with the query. Matching is also tolerant
+ * of separators: `find symbol`, `find-symbol`, and `findsymbol` all find
+ * `find_symbol`. This lets users find a tool without remembering its exact
+ * name or the words around it in the description.
+ */
+function matchesCatalogQuery(query: string, ...parts: Array<string | undefined>): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  if (words.length === 0) return true;
+  const text = parts.filter(Boolean).join(" ").toLowerCase();
+  const compactText = text.replace(/[^a-z0-9]+/gu, "");
+  return words.every((word) => {
+    if (text.includes(word)) return true;
+    const compactWord = word.replace(/[^a-z0-9]+/gu, "");
+    return compactWord.length > 0 && compactText.includes(compactWord);
+  });
+}
+
+/**
+ * Tauri rejects IPC calls with plain strings while HTTP rejects with `Error`
+ * objects. Normalise both so a failed settings action tells the user what
+ * actually went wrong instead of a generic fallback.
+ */
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "string" && error.trim()) return error;
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+  }
+  return fallback;
 }
 
 /**
@@ -94,13 +135,14 @@ type TranscriptItem =
   | { id: string; role: "tool"; callId?: string; taskId?: string; name: string; command: string; status: "running" | "done" | "error"; output: string; time: string };
 type TranscriptBlock = TranscriptItem | { id: string; role: "timeline"; items: Extract<TranscriptItem, { role: "tool" }>[] };
 type CatalogItem = { id: string; kind: string; description: string; insert_text: string; requires_approval: boolean };
-type SkillSummary = { name: string; description: string; path: string };
+type SkillSummary = { name: string; description: string; path: string; body?: string };
 type AgentSummary = { name: string; aliases: string[]; purpose: string; read_only: boolean };
 type FileCandidate = { name: string; path: string };
 type McpServerSummary = { name: string; command: string; args?: string[]; tools: string[]; transport?: "stdio" | "http"; url?: string; api_key_configured?: boolean };
 type ConnectorDraft = { name: string; transport: "stdio" | "http"; command: string; args: string; url: string; apiKey: string };
 type CatalogLayer = "root" | "connectors";
 type CatalogScope = "tools" | "skills" | "mcp" | null;
+type SettingsSection = "models" | "skills" | "mcp";
 type ReasoningEffort = "low" | "medium" | "high";
 type Attachment = { name: string; path: string; size: number };
 type PlanStep = { id?: string; label: string; description?: string };
@@ -180,11 +222,12 @@ function AssistantUIInner({
     setToastState(message === null ? null : { message, severity });
   }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("models");
   // The workspace popover: null when closed, otherwise which pane it shows.
   const [workspaceView, setWorkspaceView] = useState<null | "files" | "git">(null);
   // Resizable popovers: the size is remembered per panel.
   const historyPopover = useResizablePopover("history", { width: 420, height: 460 }, { width: 300, height: 240 });
-  const settingsPopover = useResizablePopover("settings", { width: 600, height: 640 }, { width: 340, height: 320 });
+  const settingsPopover = useResizablePopover("settings", { width: 820, height: 700 }, { width: 360, height: 360 });
   const [providerEndpoint, setProviderEndpoint] = useState("");
   const [providerApiKey, setProviderApiKey] = useState("");
   const [providerModel, setProviderModel] = useState("");
@@ -373,6 +416,16 @@ function AssistantUIInner({
       setRemoteModels([]);
     }
   }
+
+  const refreshCatalog = useCallback(async () => {
+    const value = await transportRef.current?.catalog();
+    if (!value) return;
+    setCatalogItems((value.tools as CatalogItem[] | undefined) ?? []);
+    setAgents((value.agents as AgentSummary[] | undefined) ?? []);
+    setWorkspaceFiles((value.files as FileCandidate[] | undefined) ?? []);
+    setSkills((value.skills as SkillSummary[] | undefined) ?? []);
+    setMcpServers((value.mcp_servers as McpServerSummary[] | undefined) ?? []);
+  }, []);
 
   const allConnectors = mcpServers;
   const remoteModelGroups = useMemo(() => providerProfiles.map((profile) => [
@@ -602,16 +655,10 @@ function AssistantUIInner({
     };
     const client = suppliedTransport ?? transportFactory?.(listeners) ?? createHttpTransport(serverUrl ?? "", listeners);
     transportRef.current = client;
-    void client.catalog().then((value) => {
-      setCatalogItems((value.tools as CatalogItem[] | undefined) ?? []);
-      setAgents((value.agents as AgentSummary[] | undefined) ?? []);
-      setWorkspaceFiles((value.files as FileCandidate[] | undefined) ?? []);
-      setSkills((value.skills as SkillSummary[] | undefined) ?? []);
-      setMcpServers((value.mcp_servers as McpServerSummary[] | undefined) ?? []);
-    }).catch(() => undefined);
+    void refreshCatalog().catch(() => undefined);
     client.connect().catch(() => setTransportStatus("error"));
     return () => client.close();
-  }, [serverUrl, suppliedTransport, transportFactory]);
+  }, [serverUrl, suppliedTransport, transportFactory, refreshCatalog]);
 
   useEffect(() => {
     if (transportStatus !== "connected") return;
@@ -1074,19 +1121,22 @@ function AssistantUIInner({
   }
 
   const searchableItems = useMemo(() => {
-    const query = catalogQuery.trim().toLowerCase();
-    const tools = catalogItems.filter((item) => !query || `${item.id} ${item.description}`.toLowerCase().includes(query));
-    const skillItems = skills.filter((skill) => !query || `${skill.name} ${skill.description}`.toLowerCase().includes(query));
-    const connectorItems = allConnectors.filter((server) => !query || `${server.name} ${server.command} ${server.url ?? ""}`.toLowerCase().includes(query));
+    const query = catalogQuery.trim();
+    const tools = catalogItems.filter((item) => matchesCatalogQuery(query, item.id, item.description));
+    const skillItems = skills.filter((skill) => matchesCatalogQuery(query, skill.name, skill.description));
+    const connectorItems = allConnectors.filter((server) => matchesCatalogQuery(query, server.name, server.command, server.url ?? ""));
     const files = [...workspaceFiles, ...attachments.map((file) => ({ name: file.name, path: file.path }))]
       .filter((file, index, list) => list.findIndex((candidate) => candidate.path === file.path) === index)
-      .filter((file) => !query || `${file.name} ${file.path}`.toLowerCase().includes(query));
-    const agentItems = agents.filter((agent) => !query || `${agent.name} ${agent.aliases.join(" ")} ${agent.purpose}`.toLowerCase().includes(query));
+      .filter((file) => matchesCatalogQuery(query, file.name, file.path));
+    const agentItems = agents.filter((agent) => matchesCatalogQuery(query, agent.name, agent.aliases.join(" "), agent.purpose));
     return { tools, skills: skillItems, connectors: connectorItems, files, agents: agentItems };
   }, [agents, allConnectors, attachments, catalogItems, catalogQuery, skills, workspaceFiles]);
 
+  // Slash suggestions filter on whatever the user has typed, whether that is
+  // still in the composer or has moved into the menu's filter field.
+  const slashQuery = (catalogQuery || activeTrigger?.query || "").trim();
   const nativeCommandItems: CatalogItem[] = activeTrigger?.char === "/"
-    ? matchingNativeSlashCommands(activeTrigger.query).map((command) => ({
+    ? NATIVE_SLASH_COMMANDS.filter((command) => matchesCatalogQuery(slashQuery, command.name, command.description)).map((command) => ({
       id: command.name.slice(1),
       kind: "native_command",
       description: command.description,
@@ -1095,14 +1145,14 @@ function AssistantUIInner({
     }))
     : [];
   const slashToolItems: CatalogItem[] = activeTrigger?.char === "/"
-    ? catalogItems.filter((item) => `tools/${item.id}`.toLowerCase().startsWith(activeTrigger.query.toLowerCase())).map((item) => ({
+    ? catalogItems.filter((item) => matchesCatalogQuery(slashQuery, `tools/${item.id}`, item.description)).map((item) => ({
       ...item,
       id: `tools/${item.id}`,
       insert_text: item.insert_text || `Use the ${item.id} tool: `,
     }))
     : [];
   const slashSkillItems = activeTrigger?.char === "/"
-    ? skills.filter((skill) => `skills/${skill.name}`.toLowerCase().startsWith(activeTrigger.query.toLowerCase()))
+    ? skills.filter((skill) => matchesCatalogQuery(slashQuery, `skills/${skill.name}`, skill.description))
     : [];
   const slashMcpItems: CatalogItem[] = activeTrigger?.char === "/"
     ? allConnectors.flatMap((server) => [
@@ -1121,7 +1171,7 @@ function AssistantUIInner({
         requires_approval: false,
       })),
     ])
-      .filter((item) => item.id.toLowerCase().startsWith(activeTrigger.query.toLowerCase()))
+      .filter((item) => matchesCatalogQuery(slashQuery, item.id, item.description))
     : [];
   const menuTools = activeTrigger?.char === "@" || (catalogScope !== null && catalogScope !== "tools")
     ? []
@@ -1178,7 +1228,7 @@ function AssistantUIInner({
               <button className={`icon-button chat-header-button ${workspaceView === "git" ? "selected" : ""}`} aria-label="Open source control" title="Source control" onClick={() => { setWorkspaceView((value) => (value === "git" ? null : "git")); setHistoryOpen(false); setSettingsOpen(false); }}><GitBranch size={16} /></button>
             </div>
             {historyOpen && <div className="chat-popover history-popover" style={historyPopover.style}><div className="chat-popover-header"><strong>Chat history</strong><button className="outline-button" onClick={() => void createSession()}><Plus size={13} /> New chat</button></div><nav className="compact-session-list" aria-label="Chat history">{sessions.map((session) => editingSessionId === session.id ? <div className="compact-session-edit" key={session.id}><input aria-label="Session name" value={renameDraft} autoFocus onChange={(event) => setRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void saveSessionRename(session.id); } else if (event.key === "Escape") setEditingSessionId(null); }} /><button className="approve-button" onClick={() => void saveSessionRename(session.id)}>Save</button><button className="outline-button" onClick={() => setEditingSessionId(null)}>Cancel</button></div> : <div className={`compact-session-row ${session.active ? "active" : ""}`} key={session.id}><button className={`compact-session-item ${session.active ? "active" : ""}`} onClick={() => void selectSession(session.id)}><MessageSquare size={14} /><span><strong>{session.title}</strong><small>{session.meta}</small></span></button><button className="icon-button compact-session-rename" aria-label={`Rename ${session.title}`} title="Rename session" onClick={() => beginSessionRename(session)}><Pencil size={12} /></button></div>)}</nav>{historyPopover.handle}</div>}
-            {settingsOpen && <section className="chat-popover settings-popover" style={settingsPopover.style}><div className="settings-panel-header"><div><p className="eyebrow">RUNTIME / PROVIDER</p><h2>Connect your model.</h2><p>Manage multiple provider registrations with independent model catalogs. API keys remain encrypted server-side and are never returned to the browser.</p></div><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={17} /></button></div><div className="provider-tabs"><button className={providerMode === "remote" ? "selected" : ""} onClick={() => setProviderMode("remote")}>OpenAI-compatible / OpenCode Go</button><button className={providerMode === "local" ? "selected" : ""} onClick={() => setProviderMode("local")}>Local GGUF model</button></div>{providerMode === "remote" ? <ProviderProfilesManager transport={transportRef.current} connected={transportStatus === "connected"} activeProviderId={activeProviderId} onActivated={(profile, model) => { setActiveProviderId(profile.id); setProviderEndpoint(profile.endpoint); setProviderModel(model); setProviderApi(profile.api); setProviderType(profile.provider_type); setProviderKind("remote"); setReasoningEffort(profile.reasoning_effort); setSubagentModel(profile.subagent_model ?? ""); }} onRegistryChanged={() => { void refreshProviderRegistry(); }} onToast={setToast} /> : <div className="local-model-panel"><div className="local-model-head"><div className="tool-symbol"><Bot size={17} /></div><div><strong>Local GGUF models</strong><p>Download a curated GGUF and run it in this process through llama.cpp. Runs on {localModels?.accelerator ?? "the local CPU"}{localModels?.accelerator?.includes("CPU") ? " — build with `--features cuda` for GPU offload." : "."}</p></div></div>{modelError && <p className="model-error">{modelError}</p>}<div className="model-section"><div className="model-section-title"><span>Downloaded</span><button className="outline-button" onClick={() => void refreshLocalModels()} disabled={modelBusy !== null}>Refresh</button></div>{!localModels && <p className="model-empty">Loading the model manager…</p>}{localModels?.installed.length === 0 && <p className="model-empty">No models yet. Download one below; it is verified against a pinned SHA-256 before use.</p>}{localModels?.installed.map((model) => { const state = downloads[model.id]; return <div className="model-row" key={model.path}><div className="model-row-main"><strong>{model.name}</strong><span>{formatBytes(model.size_bytes)} · {model.curated ? model.recommended_context ? `${model.recommended_context >= 1024 ? `${Math.round(model.recommended_context / 1024)}k` : model.recommended_context} ctx` : "curated GGUF" : "local GGUF"}</span></div><div className="model-row-actions">{state?.phase === "downloading" && <button className="outline-button" onClick={() => void runModelAction("cancel", async () => { await transportRef.current?.cancelDownload(model.id); })} disabled={modelBusy !== null}>{state.percent.toFixed(0)}% · Cancel</button>}{localModels.loaded === model.file_name ? <span className="model-loaded">Loaded</span> : <button className="approve-button" onClick={() => void runModelAction("load", async () => { await transportRef.current?.loadModel(model.path); })} disabled={modelBusy !== null}>{modelBusy === "load" ? "Loading…" : "Load"}</button>}</div>{state?.phase === "downloading" && <div className="model-progress"><span style={{ width: `${Math.max(2, state.percent)}%` }} /></div>}{state?.phase === "failed" && <p className="model-error">{state.message}</p>}</div>; })}{localModels && <div className="model-section-title"><span>Curated catalog</span></div>}{localModels?.catalog.map((model) => { const state = downloads[model.id]; const already = localModels.installed.some((installed) => installed.id === model.id); return <div className="model-row" key={model.id}><div className="model-row-main"><strong>{model.name}</strong><span>{formatBytes(model.size_bytes)} · {model.quant} · {Math.round(model.recommended_context / 1024)}k ctx · <a href={model.license_url} target="_blank" rel="noreferrer">license</a></span></div><div className="model-row-actions">{already ? <span className="model-installed-tag">Installed</span> : state?.phase === "downloading" ? <button className="outline-button" onClick={() => void runModelAction("cancel", async () => { await transportRef.current?.cancelDownload(model.id); })} disabled={modelBusy !== null}>{state.percent.toFixed(0)}% · Cancel</button> : state?.phase === "finished" ? <span className="model-installed-tag">Ready</span> : <button className="approve-button" onClick={() => void runModelAction("download", async () => { await transportRef.current?.downloadModel(model.id); })} disabled={modelBusy !== null}>{modelBusy === "download" ? "Starting…" : "Download"}</button>}</div>{state?.phase === "downloading" && <div className="model-progress"><span style={{ width: `${Math.max(2, state.percent)}%` }} /></div>}{state?.phase === "failed" && <p className="model-error">{state.message}</p>}</div>; })}</div><p className="model-hint">Select the loaded Local model from the composer to use it for the next run.</p></div>}{settingsPopover.handle}</section>}
+            {settingsOpen && <section className="chat-popover settings-popover" style={settingsPopover.style}><div className="settings-panel-header"><div><p className="eyebrow">SETTINGS</p><h2>Workspace settings</h2><p>Manage models, skills, and MCP servers. Changes apply to the next run; API keys stay encrypted server-side and are never returned to the browser.</p></div><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={17} /></button></div><nav className="settings-tabs" aria-label="Settings sections"><button className={settingsSection === "models" ? "selected" : ""} onClick={() => setSettingsSection("models")}>Models</button><button className={settingsSection === "skills" ? "selected" : ""} onClick={() => setSettingsSection("skills")}>Skills</button><button className={settingsSection === "mcp" ? "selected" : ""} onClick={() => setSettingsSection("mcp")}>MCP servers</button></nav>{settingsSection === "models" ? <div className="settings-section"><div className="settings-section-heading"><strong>Connect your model.</strong><span>Choose a saved provider profile or a local GGUF model.</span></div><div className="provider-tabs"><button className={providerMode === "remote" ? "selected" : ""} onClick={() => setProviderMode("remote")}>OpenAI-compatible / OpenCode Go</button><button className={providerMode === "local" ? "selected" : ""} onClick={() => setProviderMode("local")}>Local GGUF model</button></div>{providerMode === "remote" ? <ProviderProfilesManager transport={transportRef.current} connected={transportStatus === "connected"} activeProviderId={activeProviderId} onActivated={(profile, model) => { setActiveProviderId(profile.id); setProviderEndpoint(profile.endpoint); setProviderModel(model); setProviderApi(profile.api); setProviderType(profile.provider_type); setProviderKind("remote"); setReasoningEffort(profile.reasoning_effort); setSubagentModel(profile.subagent_model ?? ""); }} onRegistryChanged={() => { void refreshProviderRegistry(); }} onToast={setToast} /> : <div className="local-model-panel"><div className="local-model-head"><div className="tool-symbol"><Bot size={17} /></div><div><strong>Local GGUF models</strong><p>Download a curated GGUF and run it in this process through llama.cpp. Runs on {localModels?.accelerator ?? "the local CPU"}{localModels?.accelerator?.includes("CPU") ? " — build with `--features cuda` for GPU offload." : "."}</p></div></div>{modelError && <p className="model-error">{modelError}</p>}<div className="model-section"><div className="model-section-title"><span>Downloaded</span><button className="outline-button" onClick={() => void refreshLocalModels()} disabled={modelBusy !== null}>Refresh</button></div>{!localModels && <p className="model-empty">Loading the model manager…</p>}{localModels?.installed.length === 0 && <p className="model-empty">No models yet. Download one below; it is verified against a pinned SHA-256 before use.</p>}{localModels?.installed.map((model) => { const state = downloads[model.id]; return <div className="model-row" key={model.path}><div className="model-row-main"><strong>{model.name}</strong><span>{formatBytes(model.size_bytes)} · {model.curated ? model.recommended_context ? `${model.recommended_context >= 1024 ? `${Math.round(model.recommended_context / 1024)}k` : model.recommended_context} ctx` : "curated GGUF" : "local GGUF"}</span></div><div className="model-row-actions">{state?.phase === "downloading" && <button className="outline-button" onClick={() => void runModelAction("cancel", async () => { await transportRef.current?.cancelDownload(model.id); })} disabled={modelBusy !== null}>{state.percent.toFixed(0)}% · Cancel</button>}{localModels.loaded === model.file_name ? <span className="model-loaded">Loaded</span> : <button className="approve-button" onClick={() => void runModelAction("load", async () => { await transportRef.current?.loadModel(model.path); })} disabled={modelBusy !== null}>{modelBusy === "load" ? "Loading…" : "Load"}</button>}</div>{state?.phase === "downloading" && <div className="model-progress"><span style={{ width: `${Math.max(2, state.percent)}%` }} /></div>}{state?.phase === "failed" && <p className="model-error">{state.message}</p>}</div>; })}{localModels && <div className="model-section-title"><span>Curated catalog</span></div>}{localModels?.catalog.map((model) => { const state = downloads[model.id]; const already = localModels.installed.some((installed) => installed.id === model.id); return <div className="model-row" key={model.id}><div className="model-row-main"><strong>{model.name}</strong><span>{formatBytes(model.size_bytes)} · {model.quant} · {Math.round(model.recommended_context / 1024)}k ctx · <a href={model.license_url} target="_blank" rel="noreferrer">license</a></span></div><div className="model-row-actions">{already ? <span className="model-installed-tag">Installed</span> : state?.phase === "downloading" ? <button className="outline-button" onClick={() => void runModelAction("cancel", async () => { await transportRef.current?.cancelDownload(model.id); })} disabled={modelBusy !== null}>{state.percent.toFixed(0)}% · Cancel</button> : state?.phase === "finished" ? <span className="model-installed-tag">Ready</span> : <button className="approve-button" onClick={() => void runModelAction("download", async () => { await transportRef.current?.downloadModel(model.id); })} disabled={modelBusy !== null}>{modelBusy === "download" ? "Starting…" : "Download"}</button>}</div>{state?.phase === "downloading" && <div className="model-progress"><span style={{ width: `${Math.max(2, state.percent)}%` }} /></div>}{state?.phase === "failed" && <p className="model-error">{state.message}</p>}</div>; })}</div><p className="model-hint">Select the loaded Local model from the composer to use it for the next run.</p></div>}</div> : settingsSection === "skills" ? <SkillsSettings transport={transportRef.current} connected={transportStatus === "connected"} skills={skills} onChanged={refreshCatalog} onToast={setToast} /> : <McpSettings transport={transportRef.current} connected={transportStatus === "connected"} servers={mcpServers} onChanged={refreshCatalog} onToast={setToast} />}{settingsPopover.handle}</section>}
             {workspaceView && <WorkspacePanel key={`${workspaceView}:${activeSession.id}`} view={workspaceView} sessionId={activeSession.id} transport={transportRef.current} onClose={() => setWorkspaceView(null)} onToast={setToast} />}
           </header>
           <div ref={transcriptRef} className="transcript" aria-live="polite">
@@ -1191,9 +1241,9 @@ function AssistantUIInner({
 
           <div className="composer-wrap">{attachments.length > 0 && <div className="composer-attachments">{attachments.map((attachment) => <span className="attachment-chip" key={attachment.path}><Paperclip size={12} /> {attachment.name}<button type="button" aria-label={`Remove ${attachment.name}`} onClick={() => setAttachments((current) => current.filter((item) => item.path !== attachment.path))}><X size={12} /></button></span>)}</div>}{!runDeckCollapsed && <RunDeck collapsed={runDeckCollapsed} onToggle={() => setRunDeckCollapsed((value) => !value)} isRunning={isRunning} onStopRun={stopRun} activeRuns={activeRuns} lens={graphLens} onLensChange={setGraphLens} runIds={runIds} selectedRunId={selectedRunId} onRunChange={setSelectedRunId} focusNode={focusNode} onFocusNode={setFocusNode} graphNodes={graphNodes} plan={agentPlan} todos={agentTodos} tasks={agentTasks} toolRuns={taskTools} evidence={evidence} knowledge={knowledge} />}<div className="composer"><input ref={fileInputRef} className="file-input-hidden" type="file" multiple onChange={(event) => { void uploadAttachments(event.target.files); event.currentTarget.value = ""; }} /><button className="icon-button composer-icon" aria-label="Attach file" onClick={() => fileInputRef.current?.click()}><Paperclip size={17} /></button><div className="composer-model"><select aria-label="Configured model" className="composer-model-name" value={providerKind === "local" ? LOCAL_MODEL_VALUE : activeProviderId ? JSON.stringify([activeProviderId, providerModel]) : providerModel} onChange={(event) => selectComposerModel(event.target.value)}><option value="">Model</option>{localModels?.loaded && <option value={LOCAL_MODEL_VALUE}>Local · {localModels.loaded}</option>}{remoteModelGroups.map(([providerId, providerName, models]) => <optgroup key={providerId} label={providerName}>{models.map((model) => <option key={`${providerId}:${model}`} value={JSON.stringify([providerId, model])}>{model}</option>)}</optgroup>)}</select><select aria-label="Reasoning effort" value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value as ReasoningEffort)}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div><button className="icon-button composer-plus" aria-label="Insert tool, skill, or MCP" onPointerDown={(event) => event.stopPropagation()} onClick={() => { setCatalogOpen((value) => !value); setManualCatalog(true); setCatalogLayer("root"); setCatalogQuery(""); }}><Plus size={17} /></button><textarea ref={composerInputRef} value={draft} onChange={(event) => { setDraft(event.target.value); event.currentTarget.style.height = "auto"; event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 168)}px`; }} onKeyDown={(event) => { if (event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !event.metaKey) { event.preventDefault(); navigateComposerHistory("up"); return; } if (event.key === "ArrowDown" && !event.shiftKey && !event.altKey && !event.metaKey) { event.preventDefault(); navigateComposerHistory("down"); return; } if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendMessage(); } }} placeholder="Ask RIGA to make a change…" rows={1} /><button className={`send-button ${isRunning ? "stop-ready" : draft.trim() ? "send-ready" : ""}`} aria-label={isRunning ? "Stop run" : "Send message"} onClick={isRunning ? () => stopRun() : sendMessage}>{isRunning ? <Square size={14} fill="currentColor" /> : <Send size={16} />}</button></div>{catalogOpen && <div className="catalog-menu" ref={catalogRef} role="listbox">
               <div className="catalog-menu-header">{catalogLayer === "connectors" && <button className="catalog-back" aria-label="Back to insert menu" onClick={() => setCatalogLayer("root")}><ChevronLeft size={14} /></button>}<strong>{activeTrigger ? `${activeTrigger.char === "@" ? "Mention" : "Command"} suggestions` : catalogLayer === "root" ? "Insert into composer" : "Connectors"}</strong><button className="catalog-close" aria-label="Close insert menu" onClick={closeCatalogMenu}><X size={14} /></button></div>
-              <input className="catalog-search" autoFocus={catalogOpen} value={catalogQuery} onChange={(event) => setCatalogQuery(event.target.value)} placeholder={activeTrigger ? `Filter ${activeTrigger.char === "@" ? "files or agents" : "tools and skills"}…` : "Search tools, skills, connectors…"} aria-label="Search composer insert menu" />
+              <input className="catalog-search" autoFocus={catalogOpen && !activeTrigger} value={catalogQuery} onChange={(event) => setCatalogQuery(event.target.value)} placeholder={activeTrigger ? `Filter ${activeTrigger.char === "@" ? "files or agents" : "commands, tools, and skills"}…` : "Search tools, skills, connectors…"} aria-label="Search composer insert menu" />
               {editingConnector ? <div className="connector-form"><label>Name<input value={connectorDraft.name} onChange={(event) => setConnectorDraft({ ...connectorDraft, name: event.target.value })} placeholder="my-server" /></label><label>Transport<select value={connectorDraft.transport} onChange={(event) => setConnectorDraft({ ...connectorDraft, transport: event.target.value as "stdio" | "http" })}><option value="stdio">stdio process</option><option value="http">HTTP stream</option></select></label>{connectorDraft.transport === "stdio" ? <><label>Command<input value={connectorDraft.command} onChange={(event) => setConnectorDraft({ ...connectorDraft, command: event.target.value })} placeholder="riga-server" /></label><label>Arguments<input value={connectorDraft.args} onChange={(event) => setConnectorDraft({ ...connectorDraft, args: event.target.value })} placeholder="mcp-health-stdio" /></label></> : <><label>HTTP stream URL<input value={connectorDraft.url} onChange={(event) => setConnectorDraft({ ...connectorDraft, url: event.target.value })} placeholder="http://127.0.0.1:8787/mcp/health" /></label><label>API key<input type="password" value={connectorDraft.apiKey} onChange={(event) => setConnectorDraft({ ...connectorDraft, apiKey: event.target.value })} placeholder="RIGA_MCP_HEALTH_API_KEY (optional)" autoComplete="off" /></label></>}<div className="connector-form-actions"><button className="outline-button" onClick={() => setEditingConnector(null)}>Cancel</button><button className="approve-button" onClick={saveConnector}><Check size={14} /> Save connector</button></div></div> : <>{catalogLayer === "root" && !activeTrigger && !catalogQuery && <><small>Connectors</small><button className="catalog-category" onClick={() => setCatalogLayer("connectors")}><span><FolderOpen size={14} /> MCP connectors</span><em>{allConnectors.length} registered <ChevronDown size={13} /></em></button><small>Built-in tools</small></>}{(catalogLayer === "connectors" || catalogQuery || activeTrigger?.char === "/" || activeTrigger?.char === "@") && <>{catalogLayer === "connectors" && <div className="catalog-inline-actions"><button className="catalog-category" onClick={() => openConnectorEditor()}><span><Plus size={14} /> Add connector</span><em>stdio or HTTP stream</em></button></div>}{menuConnectors.map((server) => <button className="catalog-item" key={`connector-${server.name}`} onClick={() => insertCatalog(`Use MCP server ${server.name}: `)}><span>mcp/{server.name}</span><em>{server.transport === "http" ? server.url : server.command}<button type="button" className="catalog-edit" aria-label={`Edit ${server.name}`} onClick={(event) => { event.stopPropagation(); openConnectorEditor(server); }}><Pencil size={12} /></button></em></button>)}</>}{(catalogLayer === "root" || catalogLayer === "connectors" || catalogQuery || activeTrigger) && <>{menuTools.length > 0 && <small>{activeTrigger?.char === "/" ? "Commands and tools" : "Built-in tools"}</small>}{menuTools.map((item) => <button className="catalog-item" key={item.id} onClick={() => insertCatalog(activeTrigger?.char === "@" ? `@${item.id} ` : activeTrigger?.char === "/" ? item.insert_text || `Use the ${item.id} tool: ` : item.insert_text)}><span>{activeTrigger?.char === "/" ? `/${item.id}` : item.id}</span><em>{item.description}</em></button>)}{menuSkills.length > 0 && <small>{activeTrigger?.char === "/" ? "Skills" : "Skills and agents"}</small>}{menuSkills.map((skill) => <button className="catalog-item" key={skill.name} onClick={() => insertCatalog(activeTrigger?.char === "@" ? `@${skill.name} ` : activeTrigger?.char === "/" ? `Use the ${skill.name} skill: ` : `Use the skill tool with name ${skill.name}: `)}><span>{activeTrigger?.char === "@" ? `@${skill.name}` : activeTrigger?.char === "/" ? `/skills/${skill.name}` : `skill/${skill.name}`}</span><em>{skill.description}</em></button>)}{activeTrigger?.char === "@" && searchableItems.agents.length > 0 && <><small>Agents</small>{searchableItems.agents.map((agent) => <button className="catalog-item" key={`agent-${agent.name}`} onClick={() => insertCatalog(`@${agent.name} `)}><span>@{agent.name}</span><em>{agent.purpose}</em></button>)}</>}{activeTrigger?.char === "@" && searchableItems.files.length > 0 && <><small>Files</small>{searchableItems.files.map((file) => <button className="catalog-item" key={file.path} onClick={() => insertCatalog(`@${file.path} `)}><span>@{file.name}</span><em>{file.path}</em></button>)}</>}</>}</>}
-              {catalogQuery && menuTools.length + menuSkills.length + menuConnectors.length + searchableItems.files.length + searchableItems.agents.length === 0 && <div className="catalog-empty">No matching tools, skills, or connectors.</div>}
+              {(catalogQuery || activeTrigger?.query) && menuTools.length + menuSkills.length + menuConnectors.length + searchableItems.files.length + searchableItems.agents.length === 0 && <div className="catalog-empty">No matching tools, skills, or connectors.</div>}
             </div>}<div className="composer-footer"><span><kbd>Enter</kbd> send · <kbd>Shift Enter</kbd> newline · <kbd>↑↓</kbd> history</span>{runDeckCollapsed && <RunDeck collapsed={runDeckCollapsed} onToggle={() => setRunDeckCollapsed((value) => !value)} isRunning={isRunning} onStopRun={stopRun} activeRuns={activeRuns} lens={graphLens} onLensChange={setGraphLens} runIds={runIds} selectedRunId={selectedRunId} onRunChange={setSelectedRunId} focusNode={focusNode} onFocusNode={setFocusNode} graphNodes={graphNodes} plan={agentPlan} todos={agentTodos} tasks={agentTasks} toolRuns={taskTools} evidence={evidence} knowledge={knowledge} />}<span>RIGA Kernel · local</span></div></div>
         </section>
       </main>
@@ -1552,6 +1602,275 @@ function providerDraftFromProfile(profile: ProviderProfile): ProviderProfileDraf
   return { id: profile.id, name: profile.name, provider_type: profile.provider_type, endpoint: profile.endpoint, model: profile.model, reasoning_effort: profile.reasoning_effort, api: profile.api, subagent_model: profile.subagent_model ?? "", api_key: "" };
 }
 
+function SkillsSettings({
+  transport,
+  connected,
+  skills,
+  onChanged,
+  onToast,
+}: {
+  transport: RigaTransport | null;
+  connected: boolean;
+  skills: SkillSummary[];
+  onChanged: () => Promise<void>;
+  onToast: (message: string, severity?: ToastSeverity) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<{ original: string | null; draft: SkillInput } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [loadingName, setLoadingName] = useState<string | null>(null);
+  const filtered = useMemo(
+    () => skills.filter((skill) => matchesCatalogQuery(query, skill.name, skill.description, skill.path)),
+    [query, skills],
+  );
+
+  function startNew() {
+    setEditing({ original: null, draft: { name: "", description: "", body: "# New skill\n\n" } });
+  }
+
+  async function startEdit(skill: SkillSummary) {
+    if (!transport) return;
+    setLoadingName(skill.name);
+    try {
+      const document = await transport.readSkill(skill.name);
+      setEditing({ original: document.name, draft: { name: document.name, description: document.description, body: document.body } });
+    } catch (error) {
+      // The catalog already carries the Markdown body, so a failed live read
+      // (for example, an older kernel without the read endpoint) should not
+      // block editing entirely.
+      if (typeof skill.body === "string") {
+        setEditing({ original: skill.name, draft: { name: skill.name, description: skill.description, body: skill.body } });
+        onToast(`Opened ${skill.name} from the catalog snapshot; the live read failed.`, "error");
+      } else {
+        onToast(errorMessage(error, "Could not load that skill"), "error");
+      }
+    } finally {
+      setLoadingName(null);
+    }
+  }
+
+  async function saveSkill(event: React.FormEvent) {
+    event.preventDefault();
+    if (!transport || !editing) return;
+    const draft = {
+      name: editing.draft.name.trim(),
+      description: editing.draft.description.trim(),
+      body: editing.draft.body.trimEnd(),
+    };
+    if (!draft.name || !draft.description) {
+      onToast("Skill name and description are required", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      const saved = await transport.saveSkill(draft);
+      setEditing({ original: saved.name, draft: { name: saved.name, description: saved.description, body: saved.body } });
+      await onChanged();
+      onToast(`Saved skill ${saved.name}`);
+    } catch (error) {
+      onToast(errorMessage(error, "Skill could not be saved"), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeSkill(skill: SkillSummary) {
+    if (!transport || !window.confirm(`Delete skill “${skill.name}”? Its SKILL.md file will be removed.`)) return;
+    setBusy(true);
+    try {
+      await transport.deleteSkill(skill.name);
+      if (editing?.original === skill.name) setEditing(null);
+      await onChanged();
+      onToast(`Deleted skill ${skill.name}`);
+    } catch (error) {
+      onToast(errorMessage(error, "Skill could not be deleted"), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="settings-section settings-collection">
+    <div className="settings-collection-toolbar">
+      <label className="settings-search"><Search size={13} /><input aria-label="Search skills" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search skills by name, description, or path…" /></label>
+      <button className="outline-button" onClick={startNew} disabled={!connected || busy}><Plus size={14} /> Add skill</button>
+    </div>
+    {editing && <form className="collection-editor" onSubmit={(event) => void saveSkill(event)}>
+      <div className="collection-editor-head"><div><strong>{editing.original ? `Edit ${editing.original}` : "New skill"}</strong><span>{editing.original ? "Name is the skill directory and cannot be changed here." : "Create a reusable instruction set for the agent."}</span></div><button type="button" className="icon-button" aria-label="Close skill editor" onClick={() => setEditing(null)}><X size={15} /></button></div>
+      <div className="collection-editor-grid">
+        <label>Name<input value={editing.draft.name} disabled={Boolean(editing.original) || busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, name: event.target.value } } : current)} placeholder="code-review" /></label>
+        <label>Description<input value={editing.draft.description} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, description: event.target.value } } : current)} placeholder="What this skill helps the agent do" /></label>
+      </div>
+      <label className="collection-editor-body">Instructions<textarea rows={8} value={editing.draft.body} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, body: event.target.value } } : current)} placeholder="# Guidelines…" /></label>
+      <p className="settings-hint">Saved to <code>skills/{editing.draft.name.trim() || "<name>"}/SKILL.md</code>. It becomes available as <code>/skills/{editing.draft.name.trim() || "<name>"}</code> on the next run.</p>
+      <div className="collection-editor-actions"><button type="button" className="outline-button" onClick={() => setEditing(null)} disabled={busy}>Cancel</button><button type="submit" className="approve-button" disabled={busy || !editing.draft.name.trim() || !editing.draft.description.trim()}>{busy ? "Saving…" : "Save skill"}</button></div>
+    </form>}
+    <div className="settings-list" role="list" aria-label="Registered skills">
+      {filtered.map((skill) => <article className="settings-row" role="listitem" key={skill.name}>
+        <div className="settings-row-icon"><BookOpen size={16} /></div>
+        <div className="settings-row-main">
+          <div className="settings-row-title"><strong>{skill.name}</strong><span className="settings-badge">SKILL</span></div>
+          <p>{skill.description}</p>
+          <code>skills/{skill.name}/SKILL.md</code>
+        </div>
+        <div className="settings-row-actions">
+          <button className="outline-button" onClick={() => void startEdit(skill)} disabled={!connected || busy}>{loadingName === skill.name ? "Loading…" : "Edit"}</button>
+          <button className="danger-icon-button" aria-label={`Delete ${skill.name}`} title={`Delete ${skill.name}`} onClick={() => void removeSkill(skill)} disabled={!connected || busy}><Trash2 size={14} /></button>
+        </div>
+      </article>)}
+      {filtered.length === 0 && <p className="settings-empty">{skills.length ? "No skills match that search." : "No skills registered yet. Add one to make it available to the agent."}</p>}
+    </div>
+  </div>;
+}
+
+type McpDraft = { name: string; transport: "stdio" | "http"; command: string; args: string; url: string; apiKey: string };
+
+function newMcpDraft(): McpDraft {
+  return { name: "", transport: "stdio", command: "", args: "", url: "", apiKey: "" };
+}
+
+function mcpDraftFromServer(server: McpServerSummary): McpDraft {
+  const transport = server.transport ?? (server.url ? "http" : "stdio");
+  return {
+    name: server.name,
+    transport,
+    command: server.command === "http-stream" || server.command === "unknown" ? "" : server.command,
+    args: (server.args ?? []).join(" "),
+    url: server.url ?? "",
+    apiKey: "",
+  };
+}
+
+function isBuiltinMcpServer(server: McpServerSummary): boolean {
+  return server.name.startsWith("riga-health-");
+}
+
+function McpSettings({
+  transport,
+  connected,
+  servers,
+  onChanged,
+  onToast,
+}: {
+  transport: RigaTransport | null;
+  connected: boolean;
+  servers: McpServerSummary[];
+  onChanged: () => Promise<void>;
+  onToast: (message: string, severity?: ToastSeverity) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<{ original: string | null; draft: McpDraft } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const visibleServers = useMemo(() => servers
+    .filter((server) => matchesCatalogQuery(query, server.name, server.command, server.url ?? "", server.transport ?? "")
+      || server.tools.some((tool) => matchesCatalogQuery(query, tool)))
+    .sort((left, right) => {
+      const builtinOrder = Number(isBuiltinMcpServer(left)) - Number(isBuiltinMcpServer(right));
+      return builtinOrder || left.name.localeCompare(right.name);
+    }), [query, servers]);
+
+  function toolsFor(server: McpServerSummary): string[] {
+    const matching = server.tools.filter((tool) => matchesCatalogQuery(query, tool));
+    return query.trim() && matching.length > 0 ? matching : server.tools;
+  }
+
+  function startNew() {
+    setEditing({ original: null, draft: newMcpDraft() });
+  }
+
+  async function saveServer(event: React.FormEvent) {
+    event.preventDefault();
+    if (!transport || !editing) return;
+    const draft = editing.draft;
+    if (!draft.name.trim()) {
+      onToast("MCP server name is required", "error");
+      return;
+    }
+    if (draft.transport === "stdio" ? !draft.command.trim() : !draft.url.trim()) {
+      onToast(draft.transport === "stdio" ? "Command is required for a stdio server" : "URL is required for an HTTP server", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      await transport.saveMcpRegistry({
+        name: draft.name.trim(),
+        transport: draft.transport,
+        command: draft.transport === "stdio" ? draft.command.trim() : undefined,
+        args: draft.transport === "stdio" && draft.args.trim() ? draft.args.trim().split(/\s+/u) : [],
+        url: draft.transport === "http" ? draft.url.trim() : undefined,
+        api_key: draft.transport === "http" ? draft.apiKey.trim() || undefined : undefined,
+      });
+      setEditing(null);
+      await onChanged();
+      onToast(`Saved MCP server ${draft.name.trim()}`);
+    } catch (error) {
+      onToast(errorMessage(error, "MCP server could not be saved"), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeServer(server: McpServerSummary) {
+    if (!transport || !window.confirm(`Delete MCP server “${server.name}”?`)) return;
+    setBusy(true);
+    try {
+      await transport.deleteMcpRegistry(server.name);
+      if (editing?.original === server.name) setEditing(null);
+      await onChanged();
+      onToast(`Deleted MCP server ${server.name}`);
+    } catch (error) {
+      onToast(errorMessage(error, "MCP server could not be deleted"), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="settings-section settings-collection">
+    <div className="settings-collection-toolbar">
+      <label className="settings-search"><Search size={13} /><input aria-label="Search MCP servers and tools" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search servers, transports, or tool names…" /></label>
+      <button className="outline-button" onClick={startNew} disabled={!connected || busy}><Plus size={14} /> Add server</button>
+    </div>
+    {editing && <form className="collection-editor" onSubmit={(event) => void saveServer(event)}>
+      <div className="collection-editor-head"><div><strong>{editing.original ? `Edit ${editing.original}` : "New MCP server"}</strong><span>{editing.original ? "Leave the API key blank to keep the saved secret." : "Register a stdio process or an HTTP stream endpoint."}</span></div><button type="button" className="icon-button" aria-label="Close MCP server editor" onClick={() => setEditing(null)}><X size={15} /></button></div>
+      <div className="collection-editor-grid">
+        <label>Name<input value={editing.draft.name} disabled={Boolean(editing.original) || busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, name: event.target.value } } : current)} placeholder="my-mcp-server" /></label>
+        <label>Transport<select value={editing.draft.transport} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, transport: event.target.value as "stdio" | "http" } } : current)}><option value="stdio">stdio process</option><option value="http">HTTP stream</option></select></label>
+        {editing.draft.transport === "stdio" ? <>
+          <label>Command<input value={editing.draft.command} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, command: event.target.value } } : current)} placeholder="my-mcp-server" /></label>
+          <label>Arguments<input value={editing.draft.args} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, args: event.target.value } } : current)} placeholder="--stdio --verbose" /></label>
+        </> : <>
+          <label>HTTP stream URL<input value={editing.draft.url} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, url: event.target.value } } : current)} placeholder="https://example.com/mcp" /></label>
+          <label>API key<input type="password" value={editing.draft.apiKey} disabled={busy} onChange={(event) => setEditing((current) => current ? { ...current, draft: { ...current.draft, apiKey: event.target.value } } : current)} placeholder={servers.find((server) => server.name === editing.original)?.api_key_configured ? "•••••••• (unchanged)" : "optional"} autoComplete="new-password" /></label>
+        </>}
+      </div>
+      <div className="collection-editor-actions"><button type="button" className="outline-button" onClick={() => setEditing(null)} disabled={busy}>Cancel</button><button type="submit" className="approve-button" disabled={busy}>{busy ? "Saving…" : "Save server"}</button></div>
+    </form>}
+    <div className="settings-list" role="list" aria-label="Registered MCP servers">
+      {visibleServers.map((server) => {
+        const builtin = isBuiltinMcpServer(server);
+        return <article className="settings-row mcp-row" role="listitem" key={server.name}>
+          <div className="settings-row-icon"><Server size={16} /></div>
+          <div className="settings-row-main">
+            <div className="settings-row-title"><strong>{server.name}</strong><span className="settings-badge">{server.transport === "http" ? "HTTP" : "STDIO"}</span>{builtin && <span className="settings-badge builtin">BUILT-IN</span>}{server.api_key_configured && <span className="settings-badge secured">KEY SAVED</span>}</div>
+            <code>{server.transport === "http" ? server.url : [server.command, ...(server.args ?? [])].filter(Boolean).join(" ")}</code>
+            <div className="mcp-tools" aria-label={`Tools for ${server.name}`}>
+              {toolsFor(server).map((tool) => <span className="tool-chip" key={tool}><Wrench size={10} /> {tool}</span>)}
+              {server.tools.length === 0 && <span className="settings-muted">No tools discovered yet; tools appear after RIGA connects to this server.</span>}
+              {server.tools.length > 0 && toolsFor(server).length !== server.tools.length && <span className="settings-muted">{server.tools.length - toolsFor(server).length} more</span>}
+            </div>
+          </div>
+          <div className="settings-row-actions">
+            {builtin ? <span className="settings-muted">Managed by RIGA</span> : <>
+              <button className="outline-button" onClick={() => setEditing({ original: server.name, draft: mcpDraftFromServer(server) })} disabled={!connected || busy}>Edit</button>
+              <button className="danger-icon-button" aria-label={`Delete ${server.name}`} title={`Delete ${server.name}`} onClick={() => void removeServer(server)} disabled={!connected || busy}><Trash2 size={14} /></button>
+            </>}
+          </div>
+        </article>;
+      })}
+      {visibleServers.length === 0 && <p className="settings-empty">{servers.length ? "No MCP servers or tools match that search." : "No MCP servers registered yet. Add one to expose its tools to the agent."}</p>}
+    </div>
+  </div>;
+}
+
 function ProviderProfilesManager({
   transport,
   connected,
@@ -1686,14 +2005,26 @@ function ProviderProfilesManager({
     </div>;
   }
 
+  const selectedProfile = profiles.find((profile) => profile.id === expandedId);
   return <section className="provider-profiles-manager" aria-label="Remote provider profiles">
     <div className="provider-profile-heading"><div><strong>Remote providers</strong><span>Independent credentials, model catalogs, and provider-session mappings.</span></div><button className="outline-button" onClick={() => { setDrafts((current) => ({ ...current, [newKey]: newProviderProfileDraft() })); setExpandedId(newKey); }}><Plus size={14} /> Add provider</button></div>
-    {!profiles.length && expandedId !== newKey && <p className="provider-profile-empty">No saved providers. Add one to begin.</p>}
-    {profiles.map((profile) => <details className="provider-profile-card" key={profile.id} open={expandedId === profile.id} onToggle={(event) => { if ((event.currentTarget as HTMLDetailsElement).open) setExpandedId(profile.id); else if (expandedId === profile.id) setExpandedId(null); }}>
-      <summary><span><strong>{profile.name}</strong><small>{profile.provider_type === "opencode_open_ai_compatible" ? "OpenCode OpenAI compatible" : "OpenAI compatible"} · {profile.model || "No default model"}</small></span><span className={`provider-profile-status ${activeProviderId === profile.id ? "active" : ""}`}>{activeProviderId === profile.id ? "ACTIVE" : "SAVED"}</span></summary>
-      {renderEditor(profile.id)}
-    </details>)}
-    {expandedId === newKey && <details className="provider-profile-card new" open onToggle={(event) => { if (!(event.currentTarget as HTMLDetailsElement).open && expandedId === newKey) setExpandedId(null); }}><summary><span><strong>New provider</strong><small>Configure a separate remote registration</small></span></summary>{renderEditor(newKey)}</details>}
+    {!profiles.length && expandedId !== newKey
+      ? <p className="provider-profile-empty">No saved providers. Add one to begin.</p>
+      : <div className="provider-profile-layout">
+        <div className="provider-profile-list" role="list" aria-label="Saved provider profiles">
+          {profiles.map((profile) => <button type="button" role="listitem" className={`provider-profile-row ${expandedId === profile.id ? "selected" : ""}`} key={profile.id} onClick={() => setExpandedId(profile.id)}>
+            <span className="provider-profile-row-main"><strong>{profile.name}</strong><small>{profile.provider_type === "opencode_open_ai_compatible" ? "OpenCode OpenAI compatible" : "OpenAI compatible"} · {profile.model || "No default model"}</small></span>
+            <span className={`provider-profile-status ${activeProviderId === profile.id ? "active" : ""}`}>{activeProviderId === profile.id ? "ACTIVE" : "SAVED"}</span>
+          </button>)}
+          {expandedId === newKey && <button type="button" role="listitem" className="provider-profile-row selected" onClick={() => setExpandedId(newKey)}>
+            <span className="provider-profile-row-main"><strong>New provider</strong><small>Configure a separate remote registration</small></span>
+            <span className="provider-profile-status">DRAFT</span>
+          </button>}
+        </div>
+        <div className="provider-profile-detail">
+          {expandedId === newKey ? renderEditor(newKey) : selectedProfile ? renderEditor(selectedProfile.id) : <p className="provider-profile-empty">Select a provider to edit it, or add a new one.</p>}
+        </div>
+      </div>}
   </section>;
 }
 
