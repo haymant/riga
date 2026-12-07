@@ -332,9 +332,9 @@ fn validate_skill_name(name: &str) -> Result<&str, String> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0')
-        || !name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
+        || !name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
     {
         return Err("skill name may contain only letters, numbers, '-' and '_'".into());
     }
@@ -372,7 +372,8 @@ pub fn save_skill(root: &Path, input: SkillInput) -> Result<SkillDocument, Strin
     }
     let serialized_description = serde_json::to_string(&description)
         .unwrap_or_else(|_| format!("\"{}\"", description.replace('"', "\\\"")));
-    let document = format!("---\nname: {name}\ndescription: {serialized_description}\n---\n\n{body}\n");
+    let document =
+        format!("---\nname: {name}\ndescription: {serialized_description}\n---\n\n{body}\n");
     fs::write(&path, document)
         .map_err(|error| format!("could not save skill '{name}': {error}"))?;
     Ok(SkillDocument {

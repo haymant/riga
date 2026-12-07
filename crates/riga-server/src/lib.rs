@@ -233,10 +233,7 @@ pub fn router(state: ServerState) -> Router {
             "/mcp/registry",
             get(list_mcp_registry).post(save_mcp_registry),
         )
-        .route(
-            "/mcp/registry/{name}",
-            delete(delete_mcp_registry),
-        )
+        .route("/mcp/registry/{name}", delete(delete_mcp_registry))
         .route("/skills", post(save_skill))
         .route("/skills/{name}", get(read_skill).delete(delete_skill))
         .route("/mcp/health", post(mcp_health_http))
